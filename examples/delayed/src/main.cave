@@ -1,0 +1,151 @@
+// Slow answers without threads: each request is answered after a delay.
+//
+//     delayed [PORT]       (default 0: the system picks a port)
+//
+// It prints "listening on 127.0.0.1:PORT" and serves:
+//
+//     GET /wait/:ms        answers "waited MS ms" after MS milliseconds
+//     GET /quit            stops the server gracefully
+//
+// A request to /wait is not answered when it arrives. The program starts a
+// Basalt timer whose token is the connection id and goes back to the loop;
+// when the timer fires, it answers. A thousand clients waiting a second
+// each are all answered after about one second, by one thread.
+
+use basalt::Runtime
+use basalt::Event
+use gabbro::Server
+use gabbro::Router
+use gabbro::Params
+
+fn port_argument() -> i32 {
+    var arg: bytes = seq_new()
+    if !args::get(1, &mut arg) {
+        return 0
+    }
+    match std::parse_nonnegative_i64(&arg) {
+        Some(n) => {
+            if n <= 65535 {
+                return n as i32
+            }
+        }
+        None => { }
+    }
+    return -1
+}
+
+// The delay a request to /wait/:ms asks for, or -1 when it is not a number
+// of milliseconds up to one minute.
+fn delay_of(params: &Params) -> i64 {
+    var text: bytes = seq_new()
+    if !gabbro::param(params, "ms", &mut text) {
+        return -1
+    }
+    match std::parse_nonnegative_i64(&text) {
+        Some(n) => {
+            if n <= 60000 {
+                return n
+            }
+        }
+        None => { }
+    }
+    return -1
+}
+
+fn handle(server: &mut Server, rt: &mut Runtime, router: &Router, conn: i64) {
+    var params = gabbro::params_new()
+    var route = -1
+    match gabbro::route(server, conn, router, &mut params) {
+        Found(id) => { route = id }
+        MethodNotAllowed => { }
+        NotFound => { }
+    }
+    if route == 0 {
+        let ms = delay_of(&params)
+        if ms < 0 {
+            let ok = gabbro::respond_error(server, rt, conn, 400)
+        } else {
+            // Answer later: the timer's token says which connection. If the
+            // client leaves first, the answer is refused and nothing is lost.
+            let timer = basalt::sleep(rt, ms, conn)
+        }
+    } else if route == 1 {
+        let ok = gabbro::respond_text(server, rt, conn, 200, "stopping\n")
+        gabbro::drain(server, rt, 5000)
+    } else {
+        let ok = gabbro::respond_no_route(server, rt, conn, router)
+    }
+}
+
+// The timer of a waiting request fired: answer it with the time it asked
+// for, which is still readable from the request.
+fn answer(server: &mut Server, rt: &mut Runtime, router: &Router, conn: i64) {
+    var params = gabbro::params_new()
+    match gabbro::route(server, conn, router, &mut params) {
+        Found(id) => { }
+        MethodNotAllowed => { return }
+        NotFound => { return }
+    }
+    var text: bytes = seq_new()
+    std::append_str(&mut text, "waited ")
+    let found = gabbro::param(&params, "ms", &mut text)
+    std::append_str(&mut text, " ms\n")
+    let ok = gabbro::respond_bytes(server, rt, conn, 200, "text/plain; charset=utf-8", &text)
+}
+
+fn serve(rt: &mut Runtime, port: i32) -> i32 {
+    var server = gabbro::new_server(gabbro::default_config())
+    var listener: i64 = 0
+    match gabbro::listen_loopback(&mut server, rt, port) {
+        Ok(l) => { listener = l }
+        Err(e) => {
+            let w = fs::write_str(2, "delayed: cannot listen\n")
+            return 1
+        }
+    }
+    var banner: bytes = seq_new()
+    std::append_str(&mut banner, "listening on 127.0.0.1:")
+    std::append_i64_decimal(&mut banner, basalt::listener_port(rt, listener) as i64)
+    push(banner, '\n')
+    let w = fs::write_all(1, &banner)
+
+    var router = gabbro::router_new(false)
+    let r0 = gabbro::add_route(&mut router, "GET /wait/:ms")
+    let r1 = gabbro::add_route(&mut router, "GET /quit")
+
+    while true {
+        match gabbro::next(&mut server, rt) {
+            Request(conn) => { handle(&mut server, rt, &router, conn) }
+            Other(event) => {
+                match event {
+                    Timer(timer, token) => { answer(&mut server, rt, &router, token) }
+                    _ => { }
+                }
+            }
+            Stopped => { break }
+            Done => { break }
+            _ => { }
+        }
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let port = port_argument()
+    if port < 0 {
+        let w = fs::write_str(2, "usage: delayed [PORT]\n")
+        return 2
+    }
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            let code = serve(&mut rt, port)
+            basalt::shutdown(&mut rt)
+            return code
+        }
+        Err(e) => {
+            let w = fs::write_str(2, "delayed: cannot create the runtime\n")
+            return 1
+        }
+    }
+}

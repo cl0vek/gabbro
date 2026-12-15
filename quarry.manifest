@@ -1,0 +1,14 @@
+name:gabbro
+version:0.1.0
+description:An asynchronous HTTP/1.1 server on the Basalt runtime: an incremental message parser, a response writer, a router and a server that runs many connections on one event loop.
+license:MIT OR Apache-2.0
+category:web-development
+category:networking
+keyword:http
+keyword:server
+keyword:async
+keyword:http1
+keyword:router
+keyword:parser
+keyword:web
+dep:basalt=../basalt/src

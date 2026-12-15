@@ -1,0 +1,96 @@
+// A static file server.
+//
+//     files ROOT [PORT]    (PORT defaults to 0: the system picks a port)
+//
+// It prints "listening on 127.0.0.1:PORT", then serves the regular files
+// under the directory ROOT to GET and HEAD requests, `index.html` for a
+// directory, with single byte ranges. One access-log line per request goes
+// to standard output.
+//
+// `gabbro::serve_file` does the work: it refuses paths that leave ROOT
+// (`..`, symbolic links pointing outside), picks the Content-Type from the
+// file name, and sends large files in pieces as the client reads them.
+
+use basalt::Runtime
+use gabbro::Server
+
+fn port_argument() -> i32 {
+    var arg: bytes = seq_new()
+    if !args::get(2, &mut arg) {
+        return 0
+    }
+    match std::parse_nonnegative_i64(&arg) {
+        Some(n) => {
+            if n <= 65535 {
+                return n as i32
+            }
+        }
+        None => { }
+    }
+    return -1
+}
+
+fn handle(server: &mut Server, rt: &mut Runtime, root: &bytes, conn: i64) {
+    var raw: bytes = seq_new()
+    gabbro::path(server, conn, &mut raw)
+    // The path of a request is still percent-encoded.
+    var relative: bytes = seq_new()
+    if gabbro::percent_decode(&raw, &mut relative) {
+        let status = gabbro::serve_file(server, rt, conn, root, &relative)
+    } else {
+        let ok = gabbro::respond_error(server, rt, conn, 400)
+    }
+    var line: bytes = seq_new()
+    if gabbro::access_log(server, conn, "-", "-", &mut line) {
+        push(line, '\n')
+        let w = fs::write_all(1, &line)
+    }
+}
+
+fn serve(rt: &mut Runtime, root: &bytes, port: i32) -> i32 {
+    var server = gabbro::new_server(gabbro::default_config())
+    var listener: i64 = 0
+    match gabbro::listen_loopback(&mut server, rt, port) {
+        Ok(l) => { listener = l }
+        Err(e) => {
+            let w = fs::write_str(2, "files: cannot listen\n")
+            return 1
+        }
+    }
+    var banner: bytes = seq_new()
+    std::append_str(&mut banner, "listening on 127.0.0.1:")
+    std::append_i64_decimal(&mut banner, basalt::listener_port(rt, listener) as i64)
+    push(banner, '\n')
+    let w = fs::write_all(1, &banner)
+
+    while true {
+        match gabbro::next(&mut server, rt) {
+            Request(conn) => { handle(&mut server, rt, root, conn) }
+            Stopped => { break }
+            Done => { break }
+            _ => { }
+        }
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    var root: bytes = seq_new()
+    let port = port_argument()
+    if !args::get(1, &mut root) || port < 0 {
+        let w = fs::write_str(2, "usage: files ROOT [PORT]\n")
+        return 2
+    }
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            let code = serve(&mut rt, &root, port)
+            basalt::shutdown(&mut rt)
+            return code
+        }
+        Err(e) => {
+            let w = fs::write_str(2, "files: cannot create the runtime\n")
+            return 1
+        }
+    }
+}

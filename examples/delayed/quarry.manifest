@@ -1,0 +1,3 @@
+entry:src/main.cave
+dep:gabbro=../../src
+dep:basalt=../../../basalt/src

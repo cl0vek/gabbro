@@ -1,0 +1,3629 @@
+// Tests for Gabbro. Run from the package directory:
+//
+//     cave test tests/gabbro_test.cave --dep gabbro=src --dep basalt=../basalt/src
+//
+// Each test runs in its own process. The parser, writer and router tests
+// work on bytes alone. Every parser test parses its input three ways: in
+// one piece, split in two at every byte boundary, and one byte at a time,
+// and requires the three to agree. The server tests run a server and its
+// clients inside one Basalt runtime, over loopback.
+
+use std::Option
+use std::Result
+use basalt::Runtime
+use basalt::Event
+use gabbro::Message
+use gabbro::ParseError
+use gabbro::Limits
+use gabbro::Server
+use gabbro::Config
+use gabbro::Router
+use gabbro::Params
+use gabbro::Response
+use gabbro::ReplyTo
+
+fn b(s: &str) -> bytes {
+    return std::bytes_from_str(s)
+}
+
+fn is(got: &bytes, want: &str) -> bool {
+    if !std::bytes_eq_str(got, want) {
+        print(got)
+        return false
+    }
+    return true
+}
+
+fn has(hay: &bytes, needle: &str) -> bool {
+    return std::bytes_find_str(hay, needle, 0) >= 0
+}
+
+fn phase_text(m: &Message) -> str {
+    match gabbro::phase(m) {
+        Head => { return "head" }
+        Body => { return "body" }
+        Complete => { return "complete" }
+        Failed(e) => { return gabbro::error_text(e) }
+    }
+}
+
+fn failure_status(m: &Message) -> i32 {
+    match gabbro::phase(m) {
+        Failed(e) => { return gabbro::error_status(e) }
+        _ => { return 0 }
+    }
+}
+
+fn flag(out: &mut bytes, name: &str, value: bool) {
+    std::append_str(out, name)
+    if value {
+        std::append_str(out, "=1 ")
+    } else {
+        std::append_str(out, "=0 ")
+    }
+}
+
+// Everything observable about a message, as text.
+fn dump(m: &Message) -> bytes {
+    var o: bytes = seq_new()
+    std::append_str(&mut o, &phase_text(m))
+    std::append_str(&mut o, " m=")
+    gabbro::msg_method(m, &mut o)
+    std::append_str(&mut o, " t=")
+    gabbro::msg_target(m, &mut o)
+    std::append_str(&mut o, " p=")
+    gabbro::msg_path(m, &mut o)
+    std::append_str(&mut o, " q=")
+    gabbro::msg_query(m, &mut o)
+    std::append_str(&mut o, " h=")
+    let hh = gabbro::msg_host(m, &mut o)
+    std::append_str(&mut o, " v=")
+    std::append_i64_decimal(&mut o, gabbro::msg_minor(m) as i64)
+    std::append_str(&mut o, " s=")
+    std::append_i64_decimal(&mut o, gabbro::msg_status(m) as i64)
+    std::append_str(&mut o, " r=")
+    gabbro::msg_reason(m, &mut o)
+    std::append_str(&mut o, " cl=")
+    std::append_i64_decimal(&mut o, gabbro::msg_content_length(m))
+    push(o, ' ')
+    flag(&mut o, "chunked", gabbro::msg_is_chunked(m))
+    flag(&mut o, "keep", gabbro::msg_keep_alive(m))
+    flag(&mut o, "expect", gabbro::msg_expects_continue(m))
+    flag(&mut o, "started", gabbro::msg_started(m))
+    for i in 0..gabbro::msg_header_count(m) {
+        push(o, '[')
+        let n = gabbro::msg_header_name(m, i, &mut o)
+        push(o, '=')
+        let v = gabbro::msg_header_value(m, i, &mut o)
+        push(o, ']')
+    }
+    std::append_str(&mut o, " trailer=")
+    let t = gabbro::msg_trailer(m, "x-trailer", &mut o)
+    std::append_str(&mut o, " body=")
+    gabbro::msg_body(m, &mut o)
+    return o
+}
+
+// The dump of a message and, unless it failed, how many bytes it consumed.
+// (A failure can be noticed earlier when a line arrives in pieces, so the
+// count is then not comparable.)
+fn result(m: &Message, used: i32) -> bytes {
+    var d = dump(m)
+    if failure_status(m) == 0 {
+        std::append_str(&mut d, " used=")
+        std::append_i64_decimal(&mut d, used as i64)
+    }
+    return d
+}
+
+// kind: 0 a request, 1 a response, 2 a response to HEAD.
+fn parser(l: Limits, kind: i32) -> Message {
+    if kind == 0 {
+        return gabbro::request_parser(l)
+    }
+    return gabbro::response_parser(l, kind == 2)
+}
+
+// Parse `input` whole, and return its dump followed by the bytes consumed.
+fn whole(input: &[u8], l: Limits, kind: i32) -> bytes {
+    var m = parser(l, kind)
+    let used = gabbro::feed(&mut m, input)
+    return result(&m, used)
+}
+
+// Parse `input` in one piece, in two pieces split at every boundary, and
+// byte by byte. Returns the dump when all agree, else a text that no test
+// expects.
+fn outcome(input: &[u8], l: Limits, kind: i32) -> bytes {
+    let n = len(input)
+    let want = whole(input, l, kind)
+    for k in 0..n + 1 {
+        var m = parser(l, kind)
+        var used = gabbro::feed(&mut m, input[0:k])
+        if used == k {
+            used = used + gabbro::feed(&mut m, input[k:n])
+        }
+        let d = result(&m, used)
+        if !std::bytes_eq(&d, &want) {
+            print("split mismatch at")
+            print(k)
+            print(&want)
+            print(&d)
+            return b("SPLIT MISMATCH")
+        }
+    }
+    var m = parser(l, kind)
+    var used = 0
+    while used < n {
+        if gabbro::feed(&mut m, input[used:used + 1]) == 0 {
+            break
+        }
+        used = used + 1
+    }
+    let d = result(&m, used)
+    if !std::bytes_eq(&d, &want) {
+        print("bytewise mismatch")
+        print(&want)
+        print(&d)
+        return b("BYTEWISE MISMATCH")
+    }
+    return want
+}
+
+fn starts(d: &bytes, prefix: &str) -> bool {
+    if !std::bytes_starts_with_str(d, prefix) {
+        print(d)
+        return false
+    }
+    return true
+}
+
+// The request `text` is refused with this error text and status, however
+// it is split.
+fn rejects(text: &str, want: &str, status: i32) -> bool {
+    return rejects_bytes(&b(text), want, status)
+}
+
+fn rejects_bytes(input: &bytes, want: &str, status: i32) -> bool {
+    let d = outcome(input, gabbro::default_limits(), 0)
+    var prefix = b(want)
+    std::append_str(&mut prefix, " m=")
+    if !std::bytes_eq(d[0:min(len(d), len(prefix))], &prefix) {
+        print(&d)
+        return false
+    }
+    var m = gabbro::request_parser(gabbro::default_limits())
+    let used = gabbro::feed(&mut m, input)
+    return failure_status(&m) == status
+}
+
+fn min(a: i32, c: i32) -> i32 {
+    if a < c {
+        return a
+    }
+    return c
+}
+
+// The request `text` parses completely, however it is split.
+fn accepts(text: &str) -> bool {
+    let d = outcome(&b(text), gabbro::default_limits(), 0)
+    return starts(&d, "complete m=")
+}
+
+fn request(text: &str) -> Message {
+    var m = gabbro::request_parser(gabbro::default_limits())
+    let used = gabbro::feed(&mut m, &b(text))
+    return m
+}
+
+fn reply(text: &str) -> Message {
+    var m = gabbro::response_parser(gabbro::default_limits(), false)
+    let used = gabbro::feed(&mut m, &b(text))
+    return m
+}
+
+fn field(m: &Message, name: &str) -> bytes {
+    var out: bytes = seq_new()
+    if !gabbro::msg_header(m, name, &mut out) {
+        return b("<none>")
+    }
+    return out
+}
+
+fn body_of(m: &Message) -> bytes {
+    var out: bytes = seq_new()
+    gabbro::msg_body(m, &mut out)
+    return out
+}
+
+fn path_of(m: &Message) -> bytes {
+    var out: bytes = seq_new()
+    gabbro::msg_path(m, &mut out)
+    return out
+}
+
+fn query_of(m: &Message) -> bytes {
+    var out: bytes = seq_new()
+    gabbro::msg_query(m, &mut out)
+    return out
+}
+
+fn host_of(m: &Message) -> bytes {
+    var out: bytes = seq_new()
+    if !gabbro::msg_host(m, &mut out) {
+        return b("<none>")
+    }
+    return out
+}
+
+fn done(m: &Message) -> bool {
+    match gabbro::phase(m) {
+        Complete => { return true }
+        _ => {
+            print(&phase_text(m))
+            return false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request line (RFC 9112 3)
+// ---------------------------------------------------------------------------
+
+fn test_simple_get() -> bool {
+    let d = outcome(&b("GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n"), gabbro::default_limits(), 0)
+    return is(&d, "complete m=GET t=/index.html p=/index.html q= h=example.com v=1 s=0 r= cl=-1 chunked=0 keep=1 expect=0 started=1 [Host=example.com] trailer= body= used=47")
+}
+
+fn test_http_1_0_needs_no_host() -> bool {
+    let d = outcome(&b("GET / HTTP/1.0\r\n\r\n"), gabbro::default_limits(), 0)
+    return starts(&d, "complete m=GET t=/ p=/ q= h= v=0 ")
+}
+
+fn test_minor_version_above_1_is_1_1() -> bool {
+    let m = request("GET / HTTP/1.7\r\nHost: a\r\n\r\n")
+    return done(&m) && gabbro::msg_minor(&m) == 1 && gabbro::msg_keep_alive(&m)
+}
+
+fn test_http_2_is_505() -> bool {
+    return rejects("GET / HTTP/2.0\r\nHost: a\r\n\r\n", "unsupported HTTP version", 505)
+}
+
+fn test_http_0_9_version_is_505() -> bool {
+    return rejects("GET / HTTP/0.9\r\n\r\n", "unsupported HTTP version", 505)
+}
+
+fn test_version_without_minor() -> bool {
+    return rejects("GET / HTTP/1\r\nHost: a\r\n\r\n", "malformed HTTP version", 400)
+}
+
+fn test_version_lowercase() -> bool {
+    return rejects("GET / http/1.1\r\nHost: a\r\n\r\n", "malformed HTTP version", 400)
+}
+
+fn test_version_two_digit_major() -> bool {
+    return rejects("GET / HTTP/11.1\r\nHost: a\r\n\r\n", "malformed HTTP version", 400)
+}
+
+fn test_version_letter_minor() -> bool {
+    return rejects("GET / HTTP/1.x\r\nHost: a\r\n\r\n", "malformed HTTP version", 400)
+}
+
+fn test_request_line_without_version() -> bool {
+    // An HTTP/0.9 simple request.
+    return rejects("GET /\r\n\r\n", "malformed request line", 400)
+}
+
+fn test_request_line_one_word() -> bool {
+    return rejects("GET\r\n\r\n", "malformed request line", 400)
+}
+
+fn test_request_line_double_space() -> bool {
+    return rejects("GET  / HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request line", 400)
+}
+
+fn test_request_line_trailing_space() -> bool {
+    return rejects("GET / HTTP/1.1 \r\nHost: a\r\n\r\n", "malformed request line", 400)
+}
+
+fn test_request_line_four_parts() -> bool {
+    return rejects("GET /a b HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request line", 400)
+}
+
+fn test_request_line_leading_space() -> bool {
+    return rejects(" GET / HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request line", 400)
+}
+
+fn test_request_line_tabs() -> bool {
+    return rejects("GET\t/\tHTTP/1.1\r\nHost: a\r\n\r\n", "malformed request line", 400)
+}
+
+fn test_method_with_bad_character() -> bool {
+    return rejects("G@T / HTTP/1.1\r\nHost: a\r\n\r\n", "malformed method", 400)
+}
+
+fn test_method_is_case_sensitive() -> bool {
+    let m = request("get / HTTP/1.1\r\nHost: a\r\n\r\n")
+    return done(&m) && gabbro::msg_method_is(&m, "get") && !gabbro::msg_method_is(&m, "GET")
+}
+
+fn test_unknown_method_is_parsed() -> bool {
+    let m = request("PURGE /cache HTTP/1.1\r\nHost: a\r\n\r\n")
+    var name: bytes = seq_new()
+    gabbro::msg_method(&m, &mut name)
+    return done(&m) && is(&name, "PURGE")
+}
+
+fn test_method_with_token_punctuation() -> bool {
+    return accepts("M-SEARCH!#$%&'*+.^_`|~ / HTTP/1.1\r\nHost: a\r\n\r\n")
+}
+
+fn test_empty_lines_before_request_line_are_ignored() -> bool {
+    let d = outcome(&b("\r\n\r\nGET /x HTTP/1.1\r\nHost: a\r\n\r\n"), gabbro::default_limits(), 0)
+    return starts(&d, "complete m=GET t=/x ")
+}
+
+fn test_target_with_query() -> bool {
+    let m = request("GET /search?q=a+b&n=2 HTTP/1.1\r\nHost: a\r\n\r\n")
+    return done(&m) && is(&path_of(&m), "/search") && is(&query_of(&m), "q=a+b&n=2")
+}
+
+fn test_target_with_empty_query() -> bool {
+    let m = request("GET /p? HTTP/1.1\r\nHost: a\r\n\r\n")
+    return done(&m) && is(&path_of(&m), "/p") && is(&query_of(&m), "")
+}
+
+fn test_target_with_two_question_marks() -> bool {
+    let m = request("GET /p?a=?b HTTP/1.1\r\nHost: a\r\n\r\n")
+    return done(&m) && is(&path_of(&m), "/p") && is(&query_of(&m), "a=?b")
+}
+
+fn test_absolute_form() -> bool {
+    let m = request("GET http://example.org:8080/a/b?c=d HTTP/1.1\r\nHost: ignored.example\r\n\r\n")
+    var form = 0
+    match gabbro::msg_form(&m) {
+        Absolute => { form = 1 }
+        _ => { }
+    }
+    // RFC 9112 3.2.2: the target's authority overrides Host.
+    return done(&m) && form == 1 && is(&path_of(&m), "/a/b") && is(&query_of(&m), "c=d") && is(&host_of(&m), "example.org:8080")
+}
+
+fn test_absolute_form_without_path() -> bool {
+    let m = request("GET http://example.org HTTP/1.1\r\nHost: example.org\r\n\r\n")
+    return done(&m) && is(&path_of(&m), "/") && is(&query_of(&m), "")
+}
+
+fn test_absolute_form_query_without_path() -> bool {
+    let m = request("GET http://example.org?x=1 HTTP/1.1\r\nHost: example.org\r\n\r\n")
+    return done(&m) && is(&path_of(&m), "/") && is(&query_of(&m), "x=1") && is(&host_of(&m), "example.org")
+}
+
+fn test_absolute_form_ipv6() -> bool {
+    let m = request("GET http://[::1]:8080/x HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n")
+    return done(&m) && is(&host_of(&m), "[::1]:8080") && is(&path_of(&m), "/x")
+}
+
+fn test_absolute_form_with_userinfo() -> bool {
+    return rejects("GET http://user@example.org/ HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_absolute_form_bad_scheme() -> bool {
+    return rejects("GET 1http://example.org/ HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_absolute_form_one_slash() -> bool {
+    return rejects("GET http:/example.org/ HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_absolute_form_empty_authority() -> bool {
+    return rejects("GET http:///path HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_target_without_slash() -> bool {
+    return rejects("GET index.html HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_authority_form_with_connect() -> bool {
+    let m = request("CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n")
+    var form = 0
+    match gabbro::msg_form(&m) {
+        Authority => { form = 1 }
+        _ => { }
+    }
+    return done(&m) && form == 1 && is(&host_of(&m), "example.org:443") && is(&path_of(&m), "")
+}
+
+fn test_connect_needs_a_port() -> bool {
+    return rejects("CONNECT example.org HTTP/1.1\r\nHost: example.org\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_connect_with_origin_form() -> bool {
+    return rejects("CONNECT /path HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_authority_form_without_connect() -> bool {
+    return rejects("GET example.org:443 HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_asterisk_form_with_options() -> bool {
+    let m = request("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n")
+    var form = 0
+    match gabbro::msg_form(&m) {
+        Asterisk => { form = 1 }
+        _ => { }
+    }
+    return done(&m) && form == 1 && is(&path_of(&m), "*")
+}
+
+fn test_asterisk_form_without_options() -> bool {
+    return rejects("GET * HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_target_with_fragment() -> bool {
+    return rejects("GET /a#frag HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_target_with_control_byte() -> bool {
+    return rejects("GET /a\x01b HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_target_with_nul() -> bool {
+    return rejects("GET /a\0b HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_target_with_del() -> bool {
+    return rejects("GET /a\x7fb HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_target_with_non_ascii_byte() -> bool {
+    var input = b("GET /caf")
+    push(input, 233)
+    std::append_str(&mut input, " HTTP/1.1\r\nHost: a\r\n\r\n")
+    return rejects_bytes(&input, "malformed request target", 400)
+}
+
+fn test_target_with_bare_cr() -> bool {
+    return rejects("GET /a\rb HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_target_bad_percent_escape() -> bool {
+    return rejects("GET /a%zz HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_target_truncated_percent_escape() -> bool {
+    return rejects("GET /a%2 HTTP/1.1\r\nHost: a\r\n\r\n", "malformed request target", 400)
+}
+
+fn test_target_valid_percent_escapes() -> bool {
+    let m = request("GET /a%20b%2Fc%00?x=%zz HTTP/1.1\r\nHost: a\r\n\r\n")
+    // Escapes in the query are not checked: it is the application's.
+    return done(&m) && is(&path_of(&m), "/a%20b%2Fc%00") && is(&query_of(&m), "x=%zz")
+}
+
+fn long_request(target_len: i32) -> bytes {
+    var input = b("GET /")
+    for i in 0..target_len - 1 {
+        push(input, 'a')
+    }
+    std::append_str(&mut input, " HTTP/1.1\r\nHost: a\r\n\r\n")
+    return input
+}
+
+fn test_request_line_at_the_limit() -> bool {
+    var l = gabbro::default_limits()
+    l.max_line = 100
+    // "GET " + target + " HTTP/1.1" is 13 + target bytes.
+    let d = outcome(&long_request(87), l, 0)
+    return starts(&d, "complete m=GET ")
+}
+
+fn test_request_line_over_the_limit_is_414() -> bool {
+    var l = gabbro::default_limits()
+    l.max_line = 100
+    let d = outcome(&long_request(88), l, 0)
+    var m = gabbro::request_parser(l)
+    let used = gabbro::feed(&mut m, &long_request(88))
+    return starts(&d, "request line too long m=") && failure_status(&m) == 414
+}
+
+fn test_endless_request_line_fails_before_its_end() -> bool {
+    var m = gabbro::request_parser(gabbro::default_limits())
+    var piece = b("GET /")
+    for i in 0..9000 {
+        push(piece, 'a')
+    }
+    let used = gabbro::feed(&mut m, &piece)
+    return failure_status(&m) == 414
+}
+
+// ---------------------------------------------------------------------------
+// Header fields (RFC 9112 5, RFC 9110 5)
+// ---------------------------------------------------------------------------
+
+fn test_header_names_are_case_insensitive() -> bool {
+    let m = request("GET / HTTP/1.1\r\nhOsT: a\r\nX-Thing: v\r\n\r\n")
+    return done(&m) && is(&field(&m, "x-thing"), "v") && is(&field(&m, "X-THING"), "v") && is(&field(&m, "host"), "a")
+}
+
+fn test_header_by_index_keeps_case_and_order() -> bool {
+    let m = request("GET / HTTP/1.1\r\nHost: a\r\nX-One: 1\r\nx-two: 2\r\n\r\n")
+    var name: bytes = seq_new()
+    var value: bytes = seq_new()
+    let n1 = gabbro::msg_header_name(&m, 1, &mut name)
+    let v2 = gabbro::msg_header_value(&m, 2, &mut value)
+    var none: bytes = seq_new()
+    return gabbro::msg_header_count(&m) == 3 && is(&name, "X-One") && is(&value, "2") && !gabbro::msg_header_name(&m, 3, &mut none) && !gabbro::msg_header_value(&m, -1, &mut none)
+}
+
+fn test_header_value_whitespace_is_trimmed() -> bool {
+    let d = outcome(&b("GET / HTTP/1.1\r\nHost:a\r\nX: \t  spaced  out \t \r\n\r\n"), gabbro::default_limits(), 0)
+    return has(&d, "[Host=a][X=spaced  out]")
+}
+
+fn test_empty_header_value() -> bool {
+    let m = request("GET / HTTP/1.1\r\nHost: a\r\nX-Empty:\r\nX-Blank:   \r\n\r\n")
+    return done(&m) && is(&field(&m, "x-empty"), "") && is(&field(&m, "x-blank"), "")
+}
+
+fn test_missing_header_is_reported() -> bool {
+    let m = request("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    var out: bytes = seq_new()
+    return !gabbro::msg_header(&m, "accept", &mut out) && len(out) == 0
+}
+
+fn test_repeated_headers_are_joined() -> bool {
+    let m = request("GET / HTTP/1.1\r\nHost: a\r\nAccept: a\r\nX: y\r\naccept: b, c\r\n\r\n")
+    return done(&m) && is(&field(&m, "Accept"), "a, b, c")
+}
+
+fn test_header_value_may_hold_colons() -> bool {
+    let m = request("GET / HTTP/1.1\r\nHost: a\r\nReferer: http://x/y:z\r\n\r\n")
+    return is(&field(&m, "referer"), "http://x/y:z")
+}
+
+fn test_whitespace_before_colon() -> bool {
+    // RFC 9112 5.1: a server MUST reject this with 400.
+    return rejects("GET / HTTP/1.1\r\nHost : a\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_tab_before_colon() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nX\t: 1\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_header_without_colon() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nNoColonHere\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_header_with_empty_name() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\n: value\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_header_name_with_space() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nX Y: 1\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_header_name_with_parenthesis() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nX(y): 1\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_header_name_with_non_ascii() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nX-é: 1\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_obs_fold_with_space_in_request() -> bool {
+    // RFC 9112 5.2.
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nX: one\r\n two\r\n\r\n", "obsolete line folding", 400)
+}
+
+fn test_obs_fold_with_tab_in_request() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nX: one\r\n\ttwo\r\n\r\n", "obsolete line folding", 400)
+}
+
+fn test_first_header_line_starting_with_space() -> bool {
+    return rejects("GET / HTTP/1.1\r\n Host: a\r\n\r\n", "obsolete line folding", 400)
+}
+
+fn test_nul_in_header_value() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nX: a\0b\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_bare_cr_in_header_value() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_del_in_header_value() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nX: a\x7fb\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_vertical_tab_in_header_value() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nX: a\x0bb\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_obs_text_in_header_value_is_kept() -> bool {
+    var input = b("GET / HTTP/1.1\r\nHost: a\r\nX: caf")
+    push(input, 233)
+    push(input, 255)
+    std::append_str(&mut input, "\r\n\r\n")
+    var m = gabbro::request_parser(gabbro::default_limits())
+    let used = gabbro::feed(&mut m, &input)
+    let v = field(&m, "x")
+    return done(&m) && len(v) == 5 && v[3] == 233 && v[4] == 255
+}
+
+fn test_bare_lf_after_request_line() -> bool {
+    return rejects("GET / HTTP/1.1\nHost: a\r\n\r\n", "line not ended by CRLF", 400)
+}
+
+fn test_bare_lf_after_header() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\nX: y\r\n\r\n", "line not ended by CRLF", 400)
+}
+
+fn test_bare_lf_ending_the_head() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\n\n", "line not ended by CRLF", 400)
+}
+
+fn test_all_bare_lf() -> bool {
+    return rejects("GET / HTTP/1.1\nHost: a\n\n", "line not ended by CRLF", 400)
+}
+
+fn many_headers(count: i32) -> bytes {
+    var input = b("GET / HTTP/1.1\r\nHost: a\r\n")
+    for i in 1..count {
+        std::append_str(&mut input, "X-")
+        std::append_i64_decimal(&mut input, i as i64)
+        std::append_str(&mut input, ": v\r\n")
+    }
+    std::append_str(&mut input, "\r\n")
+    return input
+}
+
+fn test_header_count_at_the_limit() -> bool {
+    var l = gabbro::default_limits()
+    l.max_headers = 8
+    let d = outcome(&many_headers(8), l, 0)
+    return starts(&d, "complete m=GET ")
+}
+
+fn test_header_count_over_the_limit_is_431() -> bool {
+    var l = gabbro::default_limits()
+    l.max_headers = 8
+    let d = outcome(&many_headers(9), l, 0)
+    var m = gabbro::request_parser(l)
+    let used = gabbro::feed(&mut m, &many_headers(9))
+    return starts(&d, "header fields too large m=") && failure_status(&m) == 431
+}
+
+fn test_header_line_over_the_limit_is_431() -> bool {
+    var l = gabbro::default_limits()
+    l.max_line = 64
+    var input = b("GET / HTTP/1.1\r\nHost: a\r\nX: ")
+    for i in 0..62 {
+        push(input, 'v')
+    }
+    std::append_str(&mut input, "\r\n\r\n")
+    let d = outcome(&input, l, 0)
+    return starts(&d, "header fields too large m=")
+}
+
+fn test_header_line_at_the_limit() -> bool {
+    var l = gabbro::default_limits()
+    l.max_line = 64
+    var input = b("GET / HTTP/1.1\r\nHost: a\r\nX: ")
+    for i in 0..61 {
+        push(input, 'v')
+    }
+    std::append_str(&mut input, "\r\n\r\n")
+    let d = outcome(&input, l, 0)
+    return starts(&d, "complete m=GET ")
+}
+
+fn test_head_over_the_total_limit_is_431() -> bool {
+    var l = gabbro::default_limits()
+    l.max_line = 64
+    l.max_head = 125
+    // The head is 126 bytes with its blank line.
+    let d = outcome(&many_headers(13), l, 0)
+    return starts(&d, "header fields too large m=")
+}
+
+fn test_head_at_the_total_limit() -> bool {
+    var l = gabbro::default_limits()
+    l.max_line = 64
+    l.max_head = 126
+    let d = outcome(&many_headers(13), l, 0)
+    return starts(&d, "complete m=GET ")
+}
+
+fn test_max_headers_zero_refuses_any_header() -> bool {
+    var l = gabbro::default_limits()
+    l.max_headers = 0
+    let d = outcome(&b("GET / HTTP/1.0\r\nX: y\r\n\r\n"), l, 0)
+    let e = outcome(&b("GET / HTTP/1.0\r\n\r\n"), l, 0)
+    return starts(&d, "header fields too large m=") && starts(&e, "complete m=")
+}
+
+fn test_limits_are_cleaned() -> bool {
+    var l = gabbro::default_limits()
+    l.max_line = -5
+    l.max_head = 0
+    l.max_body = -1
+    l.max_trailer = -1
+    // A line limit of 16 still fits this request; a body does not fit 0.
+    let d = outcome(&b("GET / HTTP/1.0\r\n\r\n"), l, 0)
+    let e = outcome(&b("POST / HTTP/1.0\r\nContent-Length: 1\r\n\r\nx"), l, 0)
+    return starts(&d, "complete m=") && starts(&e, "header fields too large m=")
+}
+
+// ---------------------------------------------------------------------------
+// Host (RFC 9112 3.2)
+// ---------------------------------------------------------------------------
+
+fn test_http_1_1_without_host() -> bool {
+    return rejects("GET / HTTP/1.1\r\nAccept: x\r\n\r\n", "missing or malformed Host", 400)
+}
+
+fn test_two_host_lines() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n", "missing or malformed Host", 400)
+}
+
+fn test_two_host_lines_in_http_1_0() -> bool {
+    return rejects("GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n", "missing or malformed Host", 400)
+}
+
+fn test_host_with_space() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a b\r\n\r\n", "missing or malformed Host", 400)
+}
+
+fn test_host_with_path() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a/b\r\n\r\n", "missing or malformed Host", 400)
+}
+
+fn test_host_with_userinfo() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: user@a\r\n\r\n", "missing or malformed Host", 400)
+}
+
+fn test_host_list() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a, b\r\n\r\n", "missing or malformed Host", 400)
+}
+
+fn test_host_bad_port() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: a:80x\r\n\r\n", "missing or malformed Host", 400)
+}
+
+fn test_empty_host_is_allowed() -> bool {
+    return accepts("GET / HTTP/1.1\r\nHost:\r\n\r\n")
+}
+
+fn test_host_with_port_and_ipv6() -> bool {
+    return accepts("GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n") && accepts("GET / HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n") && accepts("GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n")
+}
+
+fn test_host_unclosed_bracket() -> bool {
+    return rejects("GET / HTTP/1.1\r\nHost: [::1\r\n\r\n", "missing or malformed Host", 400)
+}
+
+// ---------------------------------------------------------------------------
+// Content-Length (RFC 9112 6.2, 6.3)
+// ---------------------------------------------------------------------------
+
+fn test_get_has_no_body() -> bool {
+    let d = outcome(&b("GET / HTTP/1.1\r\nHost: a\r\n\r\nNEXT"), gabbro::default_limits(), 0)
+    return starts(&d, "complete m=GET ") && has(&d, " body= used=27")
+}
+
+fn test_content_length_zero() -> bool {
+    let d = outcome(&b("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\nNEXT"), gabbro::default_limits(), 0)
+    return starts(&d, "complete m=POST ") && has(&d, " cl=0 ") && has(&d, " body= used=47")
+}
+
+fn test_content_length_body() -> bool {
+    let d = outcome(&b("POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhelloGET"), gabbro::default_limits(), 0)
+    return starts(&d, "complete m=POST ") && has(&d, " cl=5 ") && has(&d, " body=hello used=53")
+}
+
+fn test_body_may_hold_any_byte() -> bool {
+    var input = b("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\n")
+    push(input, 0)
+    push(input, 13)
+    push(input, 10)
+    push(input, 255)
+    push(input, 10)
+    push(input, 10)
+    var m = gabbro::request_parser(gabbro::default_limits())
+    let used = gabbro::feed(&mut m, &input)
+    let body = body_of(&m)
+    return done(&m) && used == len(input) && len(body) == 6 && body[0] == 0 && body[3] == 255
+}
+
+fn test_phase_moves_from_head_to_body_to_complete() -> bool {
+    var m = gabbro::request_parser(gabbro::default_limits())
+    let fresh = is(&b(&phase_text(&m)), "head") && !gabbro::msg_started(&m)
+    let a = gabbro::feed(&mut m, &b("POST / HTTP/1.1\r\nHost: a\r\nContent-Le"))
+    let in_head = is(&b(&phase_text(&m)), "head") && gabbro::msg_started(&m)
+    let c = gabbro::feed(&mut m, &b("ngth: 4\r\n\r\nab"))
+    let in_body = is(&b(&phase_text(&m)), "body") && is(&field(&m, "content-length"), "4")
+    let e = gabbro::feed(&mut m, &b("cdXYZ"))
+    return fresh && in_head && in_body && done(&m) && e == 2 && is(&body_of(&m), "abcd")
+}
+
+fn test_content_length_with_plus() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\nhello", "malformed Content-Length", 400)
+}
+
+fn test_content_length_negative() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n", "malformed Content-Length", 400)
+}
+
+fn test_content_length_empty() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\n", "malformed Content-Length", 400)
+}
+
+fn test_content_length_hex() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x5\r\n\r\nhello", "malformed Content-Length", 400)
+}
+
+fn test_content_length_with_inner_space() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1 0\r\n\r\n", "malformed Content-Length", 400)
+}
+
+fn test_content_length_decimal_point() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5.0\r\n\r\nhello", "malformed Content-Length", 400)
+}
+
+fn test_content_length_non_ascii_digits() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: ٥\r\n\r\nhello", "malformed Content-Length", 400)
+}
+
+fn test_content_length_list_of_equal_values() -> bool {
+    // RFC 9112 6.3 allows accepting "5, 5"; this parser refuses it.
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\nhello", "malformed Content-Length", 400)
+}
+
+fn test_content_length_19_digits() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000000000000000\r\n\r\n", "malformed Content-Length", 400)
+}
+
+fn test_content_length_18_digits_is_too_large() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 999999999999999999\r\n\r\n", "body too large", 413)
+}
+
+fn test_content_length_leading_zeros() -> bool {
+    let m = request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0003\r\n\r\nabc")
+    return done(&m) && is(&body_of(&m), "abc") && gabbro::msg_content_length(&m) == 3
+}
+
+fn test_duplicate_content_length_same_value() -> bool {
+    // Request smuggling: two Content-Length lines, even when they agree.
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello", "duplicate Content-Length", 400)
+}
+
+fn test_duplicate_content_length_different_values() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!", "duplicate Content-Length", 400)
+}
+
+fn test_duplicate_content_length_different_case() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\ncontent-length: 5\r\n\r\nhello", "duplicate Content-Length", 400)
+}
+
+fn test_content_length_over_max_body_is_413() -> bool {
+    var l = gabbro::default_limits()
+    l.max_body = 4
+    let d = outcome(&b("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello"), l, 0)
+    // It fails at the end of the head, before any body byte is read.
+    var m = gabbro::request_parser(l)
+    let used = gabbro::feed(&mut m, &b("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello"))
+    return starts(&d, "body too large m=") && used == 47 && len(m.body) == 0
+}
+
+fn test_content_length_at_max_body() -> bool {
+    var l = gabbro::default_limits()
+    l.max_body = 5
+    let d = outcome(&b("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello"), l, 0)
+    return starts(&d, "complete m=POST ")
+}
+
+// ---------------------------------------------------------------------------
+// Transfer-Encoding and request smuggling (RFC 9112 6.1, 6.3, 7.1)
+// ---------------------------------------------------------------------------
+
+fn test_chunked_body() -> bool {
+    let d = outcome(&b("POST /u HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\nNEXT"), gabbro::default_limits(), 0)
+    return starts(&d, "complete m=POST ") && has(&d, " cl=-1 chunked=1 ") && has(&d, " body=hello world used=83")
+}
+
+fn test_chunked_coding_name_is_case_insensitive() -> bool {
+    let m = request("POST / HTTP/1.1\r\nHost: a\r\ntransfer-encoding: CHUNKED\r\n\r\n1\r\nx\r\n0\r\n\r\n")
+    return done(&m) && is(&body_of(&m), "x")
+}
+
+fn test_chunk_sizes_in_hex() -> bool {
+    let m = request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0b\r\nabcdefghijk\r\n000\r\n\r\n")
+    return done(&m) && is(&body_of(&m), "0123456789abcdefghijk")
+}
+
+fn test_chunk_extensions_are_ignored() -> bool {
+    let d = outcome(&b("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3;name=value;other\r\nabc\r\n0;last=\"yes\"\r\n\r\n"), gabbro::default_limits(), 0)
+    return starts(&d, "complete m=POST ") && has(&d, " body=abc used=")
+}
+
+fn test_empty_chunked_body() -> bool {
+    let m = request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    return done(&m) && len(m.body) == 0
+}
+
+fn test_chunk_data_may_hold_crlf() -> bool {
+    let m = request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n6\r\na\r\n0\r\n\r\n0\r\n\r\n")
+    return done(&m) && is(&body_of(&m), "a\r\n0\r\n")
+}
+
+fn test_chunked_trailers() -> bool {
+    let d = outcome(&b("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX-Trailer: sum\r\nOther: 1\r\n\r\n"), gabbro::default_limits(), 0)
+    return starts(&d, "complete m=POST ") && has(&d, " trailer=sum body=hi used=")
+}
+
+fn test_trailers_are_not_headers() -> bool {
+    // RFC 9112 7.1.2: a trailer must not change framing or routing.
+    let m = request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 99\r\nHost: evil\r\n\r\n")
+    var out: bytes = seq_new()
+    return done(&m) && gabbro::msg_header_count(&m) == 2 && is(&field(&m, "content-length"), "<none>") && is(&field(&m, "host"), "a") && gabbro::msg_trailer(&m, "content-length", &mut out) && is(&out, "99")
+}
+
+fn test_trailer_is_unavailable_before_the_end() -> bool {
+    var m = gabbro::request_parser(gabbro::default_limits())
+    let used = gabbro::feed(&mut m, &b("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: v\r\n"))
+    var out: bytes = seq_new()
+    let early = gabbro::msg_trailer(&m, "x-trailer", &mut out)
+    let more = gabbro::feed(&mut m, &b("\r\n"))
+    return !early && done(&m) && gabbro::msg_trailer(&m, "x-trailer", &mut out) && is(&out, "v")
+}
+
+fn test_cl_te_smuggling() -> bool {
+    // CL.TE: a front end honouring Content-Length would forward "0\r\n\r\nG"
+    // as the body while this server stopped at the last chunk.
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nG", "both Content-Length and Transfer-Encoding", 400)
+}
+
+fn test_te_cl_smuggling() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n5c\r\nGPOST", "both Content-Length and Transfer-Encoding", 400)
+}
+
+fn test_te_with_content_length_zero() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "both Content-Length and Transfer-Encoding", 400)
+}
+
+fn test_te_xchunked() -> bool {
+    // TE.TE: an obfuscated coding one side might read as "chunked".
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n0\r\n\r\n", "malformed Transfer-Encoding", 400)
+}
+
+fn test_te_chunked_with_parameter() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;q=1\r\n\r\n0\r\n\r\n", "malformed Transfer-Encoding", 400)
+}
+
+fn test_te_identity() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\n\r\n", "malformed Transfer-Encoding", 400)
+}
+
+fn test_te_gzip_then_chunked_is_501() -> bool {
+    // RFC 9112 6.1: a coding the server does not implement.
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", "unsupported transfer coding", 501)
+}
+
+fn test_te_chunked_not_final() -> bool {
+    // RFC 9112 6.3: the length cannot be determined; 400.
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n", "malformed Transfer-Encoding", 400)
+}
+
+fn test_te_chunked_twice() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n", "malformed Transfer-Encoding", 400)
+}
+
+fn test_te_two_lines_chunked() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "malformed Transfer-Encoding", 400)
+}
+
+fn test_te_two_lines_gzip_chunked_is_501() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "unsupported transfer coding", 501)
+}
+
+fn test_te_two_lines_chunked_then_identity() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n0\r\n\r\n", "malformed Transfer-Encoding", 400)
+}
+
+fn test_te_empty_list_element() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: , chunked\r\n\r\n0\r\n\r\n", "malformed Transfer-Encoding", 400)
+}
+
+fn test_te_empty_value() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:\r\n\r\n", "malformed Transfer-Encoding", 400)
+}
+
+fn test_te_trailing_comma() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked,\r\n\r\n0\r\n\r\n", "malformed Transfer-Encoding", 400)
+}
+
+fn test_te_with_tab_is_chunked() -> bool {
+    // Optional whitespace around the value is trimmed for every header, so
+    // there is one reading only.
+    let m = request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:\tchunked\t\r\n\r\n1\r\nx\r\n0\r\n\r\n")
+    return done(&m) && gabbro::msg_is_chunked(&m)
+}
+
+fn test_te_space_before_colon() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_te_folded_value() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:\r\n chunked\r\n\r\n0\r\n\r\n", "obsolete line folding", 400)
+}
+
+fn test_te_with_vertical_tab() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \x0bchunked\r\n\r\n0\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_te_in_http_1_0() -> bool {
+    // RFC 9112 6.1: faulty framing in an HTTP/1.0 message.
+    return rejects("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "malformed Transfer-Encoding", 400)
+}
+
+fn test_te_header_name_with_underscore_is_another_header() -> bool {
+    // "Transfer_Encoding" is a valid field name and not Transfer-Encoding.
+    let d = outcome(&b("POST / HTTP/1.1\r\nHost: a\r\nTransfer_Encoding: chunked\r\nContent-Length: 2\r\n\r\nhi"), gabbro::default_limits(), 0)
+    return starts(&d, "complete m=POST ") && has(&d, " cl=2 chunked=0 ") && has(&d, " body=hi used=")
+}
+
+fn test_chunk_size_not_hex() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_size_empty() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_size_with_0x() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0x5\r\nhello\r\n0\r\n\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_size_negative() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_size_leading_space() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n 5\r\nhello\r\n0\r\n\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_size_trailing_space() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_size_space_before_extension() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5 ;x\r\nhello\r\n0\r\n\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_size_16_hex_digits() -> bool {
+    // Too wide for a signed 64-bit count: refused before it can overflow.
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1000000000000000\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_size_huge_is_413() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\n", "malformed chunk", 400) && rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffff\r\n", "body too large", 413)
+}
+
+fn test_chunk_size_line_bare_lf() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n", "line not ended by CRLF", 400)
+}
+
+fn test_chunk_extension_with_control_byte() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;a\x01b\r\nhello\r\n0\r\n\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_data_without_crlf() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX\r\n0\r\n\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_data_followed_by_bare_lf() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\n0\r\n\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_data_followed_by_cr_only() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r0\r\n\r\n", "malformed chunk", 400)
+}
+
+fn test_chunk_shorter_than_its_size_swallows_the_terminator() -> bool {
+    // "3\r\nab\r\n" declares 3 bytes: 'a', 'b', CR. Then LF is not CRLF.
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab\r\n0\r\n\r\n", "malformed chunk", 400)
+}
+
+fn test_chunked_body_over_max_body_is_413() -> bool {
+    var l = gabbro::default_limits()
+    l.max_body = 8
+    let ok = outcome(&b("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n"), l, 0)
+    let over = outcome(&b("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n5\r\nefghi\r\n0\r\n\r\n"), l, 0)
+    return starts(&ok, "complete m=POST ") && starts(&over, "body too large m=")
+}
+
+fn test_chunk_size_line_too_long() -> bool {
+    var l = gabbro::default_limits()
+    l.max_line = 32
+    var input = b("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1;")
+    for i in 0..40 {
+        push(input, 'e')
+    }
+    std::append_str(&mut input, "\r\nx\r\n0\r\n\r\n")
+    let d = outcome(&input, l, 0)
+    return starts(&d, "malformed chunk m=")
+}
+
+fn test_trailer_section_too_large_is_431() -> bool {
+    var l = gabbro::default_limits()
+    l.max_trailer = 18
+    let ok = outcome(&b("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nA: 12345678901\r\n\r\n"), l, 0)
+    let over = outcome(&b("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nA: 123456789012\r\n\r\n"), l, 0)
+    return starts(&ok, "complete m=POST ") && starts(&over, "header fields too large m=")
+}
+
+fn test_trailer_fields_count_towards_max_headers() -> bool {
+    var l = gabbro::default_limits()
+    l.max_headers = 3
+    let d = outcome(&b("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nA: 1\r\nB: 2\r\n\r\n"), l, 0)
+    return starts(&d, "header fields too large m=")
+}
+
+fn test_malformed_trailer_line() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nnot a field\r\n\r\n", "malformed header field", 400)
+}
+
+fn test_folded_trailer_line() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nA: 1\r\n 2\r\n\r\n", "obsolete line folding", 400)
+}
+
+fn test_trailer_section_ending_with_bare_lf() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\n", "line not ended by CRLF", 400)
+}
+
+fn test_large_chunked_body_in_small_pieces() -> bool {
+    var input = b("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+    var want: bytes = seq_new()
+    var x = 7
+    for chunk in 0..200 {
+        var data: bytes = seq_new()
+        for i in 0..chunk * 5 + 1 {
+            x = (x * 31 + 11) % 251
+            push(data, x as u8)
+        }
+        gabbro::encode_chunk(&mut input, &data)
+        std::append_bytes(&mut want, &data)
+    }
+    gabbro::encode_last_chunk(&mut input)
+    var m = gabbro::request_parser(gabbro::default_limits())
+    var pos = 0
+    while pos < len(input) {
+        let end = min(pos + 7, len(input))
+        let used = gabbro::feed(&mut m, input[pos:end])
+        if used != end - pos {
+            return false
+        }
+        pos = end
+    }
+    var one = gabbro::request_parser(gabbro::default_limits())
+    let used = gabbro::feed(&mut one, &input)
+    return done(&m) && std::bytes_eq(&m.body, &want) && done(&one) && std::bytes_eq(&one.body, &want) && len(want) == 99700
+}
+
+// ---------------------------------------------------------------------------
+// Expect and Connection (RFC 9110 10.1.1, RFC 9112 9.3)
+// ---------------------------------------------------------------------------
+
+fn test_expect_100_continue() -> bool {
+    var m = gabbro::request_parser(gabbro::default_limits())
+    let used = gabbro::feed(&mut m, &b("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nExpect: 100-Continue\r\n\r\n"))
+    return is(&b(&phase_text(&m)), "body") && gabbro::msg_expects_continue(&m)
+}
+
+fn test_unknown_expectation_is_417() -> bool {
+    return rejects("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nExpect: 200-ok\r\n\r\nabc", "unsupported expectation", 417)
+}
+
+fn test_expect_is_ignored_in_http_1_0() -> bool {
+    let m = request("POST / HTTP/1.0\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\nx")
+    let n = request("POST / HTTP/1.0\r\nContent-Length: 1\r\nExpect: nonsense\r\n\r\nx")
+    return done(&m) && !gabbro::msg_expects_continue(&m) && done(&n)
+}
+
+fn keeps(text: &str) -> bool {
+    let m = request(text)
+    return done(&m) && gabbro::msg_keep_alive(&m)
+}
+
+fn closes(text: &str) -> bool {
+    let m = request(text)
+    return done(&m) && !gabbro::msg_keep_alive(&m)
+}
+
+fn test_http_1_1_is_persistent_by_default() -> bool {
+    return keeps("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+}
+
+fn test_connection_close() -> bool {
+    return closes("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n") && closes("GET / HTTP/1.1\r\nHost: a\r\nconnection: CLOSE\r\n\r\n")
+}
+
+fn test_connection_close_in_a_list() -> bool {
+    return closes("GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, close\r\n\r\n") && closes("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nConnection: x,close ,y\r\n\r\n")
+}
+
+fn test_connection_token_must_match_whole() -> bool {
+    return keeps("GET / HTTP/1.1\r\nHost: a\r\nConnection: closed, not-close\r\n\r\n")
+}
+
+fn test_http_1_0_closes_by_default() -> bool {
+    return closes("GET / HTTP/1.0\r\n\r\n")
+}
+
+fn test_http_1_0_keep_alive() -> bool {
+    return keeps("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n") && closes("GET / HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n")
+}
+
+// ---------------------------------------------------------------------------
+// Pipelining, reset, end of input
+// ---------------------------------------------------------------------------
+
+fn test_pipelined_requests_parse_in_order() -> bool {
+    let input = b("GET /1 HTTP/1.1\r\nHost: a\r\n\r\nPOST /2 HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabcPOST /3 HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nxy\r\n0\r\n\r\nGET /4 HTTP/1.0\r\n\r\n")
+    var m = gabbro::request_parser(gabbro::default_limits())
+    var seen: bytes = seq_new()
+    var pos = 0
+    var count = 0
+    while pos < len(input) {
+        pos = pos + gabbro::feed(&mut m, input[pos:len(input)])
+        if !done(&m) {
+            return false
+        }
+        gabbro::msg_path(&m, &mut seen)
+        push(seen, '=')
+        gabbro::msg_body(&m, &mut seen)
+        push(seen, ' ')
+        gabbro::reset(&mut m)
+        count = count + 1
+    }
+    return count == 4 && is(&seen, "/1= /2=abc /3=xy /4= ")
+}
+
+fn test_pipelined_requests_one_byte_at_a_time() -> bool {
+    let input = b("GET /1 HTTP/1.1\r\nHost: a\r\n\r\nPOST /2 HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabcGET /3 HTTP/1.1\r\nHost: a\r\n\r\n")
+    var m = gabbro::request_parser(gabbro::default_limits())
+    var seen: bytes = seq_new()
+    for i in 0..len(input) {
+        if gabbro::feed(&mut m, input[i:i + 1]) != 1 {
+            return false
+        }
+        match gabbro::phase(&m) {
+            Complete => {
+                gabbro::msg_path(&m, &mut seen)
+                gabbro::msg_body(&m, &mut seen)
+                gabbro::reset(&mut m)
+            }
+            Failed(e) => { return false }
+            _ => { }
+        }
+    }
+    return is(&seen, "/1/2abc/3")
+}
+
+fn test_feed_after_complete_consumes_nothing() -> bool {
+    var m = request("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    return gabbro::feed(&mut m, &b("GET / HTTP/1.1\r\n")) == 0 && done(&m)
+}
+
+fn test_feed_after_failure_consumes_nothing() -> bool {
+    var m = request("BAD\r\n")
+    return gabbro::feed(&mut m, &b("GET / HTTP/1.1\r\nHost: a\r\n\r\n")) == 0 && failure_status(&m) == 400
+}
+
+fn test_feed_empty_input() -> bool {
+    var m = gabbro::request_parser(gabbro::default_limits())
+    let empty: bytes = seq_new()
+    return gabbro::feed(&mut m, &empty) == 0 && !gabbro::msg_started(&m)
+}
+
+fn test_reset_forgets_the_message() -> bool {
+    var m = request("POST /old HTTP/1.0\r\nContent-Length: 3\r\nX: y\r\n\r\nabc")
+    gabbro::reset(&mut m)
+    let fresh = dump(&m)
+    let used = gabbro::feed(&mut m, &b("GET /new HTTP/1.1\r\nHost: h\r\n\r\n"))
+    return is(&fresh, "head m= t= p= q= h= v=1 s=0 r= cl=-1 chunked=0 keep=0 expect=0 started=0  trailer= body=") && done(&m) && is(&path_of(&m), "/new") && gabbro::msg_header_count(&m) == 1 && len(m.body) == 0
+}
+
+fn test_accessors_before_the_request_line() -> bool {
+    var m = gabbro::request_parser(gabbro::default_limits())
+    let used = gabbro::feed(&mut m, &b("GET /partial HT"))
+    let d = dump(&m)
+    return is(&d, "head m= t= p= q= h= v=1 s=0 r= cl=-1 chunked=0 keep=0 expect=0 started=1  trailer= body=")
+}
+
+fn test_finish_on_an_unused_parser() -> bool {
+    var m = gabbro::request_parser(gabbro::default_limits())
+    gabbro::finish(&mut m)
+    return is(&b(&phase_text(&m)), "head")
+}
+
+fn test_finish_in_the_head_is_truncated() -> bool {
+    var m = gabbro::request_parser(gabbro::default_limits())
+    let used = gabbro::feed(&mut m, &b("GET / HTTP/1.1\r\nHost"))
+    gabbro::finish(&mut m)
+    return is(&b(&phase_text(&m)), "message truncated") && failure_status(&m) == 400
+}
+
+fn test_finish_in_the_body_is_truncated() -> bool {
+    var m = gabbro::request_parser(gabbro::default_limits())
+    let used = gabbro::feed(&mut m, &b("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc"))
+    gabbro::finish(&mut m)
+    var c = gabbro::request_parser(gabbro::default_limits())
+    let used2 = gabbro::feed(&mut c, &b("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"))
+    gabbro::finish(&mut c)
+    return is(&b(&phase_text(&m)), "message truncated") && is(&b(&phase_text(&c)), "message truncated")
+}
+
+fn test_finish_after_complete_changes_nothing() -> bool {
+    var m = request("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    gabbro::finish(&mut m)
+    return done(&m)
+}
+
+fn test_error_texts_are_distinct_and_statuses_known() -> bool {
+    var texts: [bytes] = seq_new()
+    push(texts, b(&gabbro::error_text(ParseError::BadLineEnding)))
+    push(texts, b(&gabbro::error_text(ParseError::BadRequestLine)))
+    push(texts, b(&gabbro::error_text(ParseError::BadMethod)))
+    push(texts, b(&gabbro::error_text(ParseError::BadTarget)))
+    push(texts, b(&gabbro::error_text(ParseError::BadVersion)))
+    push(texts, b(&gabbro::error_text(ParseError::UnsupportedVersion)))
+    push(texts, b(&gabbro::error_text(ParseError::TargetTooLong)))
+    push(texts, b(&gabbro::error_text(ParseError::HeadTooLarge)))
+    push(texts, b(&gabbro::error_text(ParseError::BadHeader)))
+    push(texts, b(&gabbro::error_text(ParseError::ObsoleteFold)))
+    push(texts, b(&gabbro::error_text(ParseError::BadContentLength)))
+    push(texts, b(&gabbro::error_text(ParseError::DuplicateContentLength)))
+    push(texts, b(&gabbro::error_text(ParseError::ConflictingLength)))
+    push(texts, b(&gabbro::error_text(ParseError::BadTransferEncoding)))
+    push(texts, b(&gabbro::error_text(ParseError::UnsupportedTransferEncoding)))
+    push(texts, b(&gabbro::error_text(ParseError::BadHost)))
+    push(texts, b(&gabbro::error_text(ParseError::BadExpectation)))
+    push(texts, b(&gabbro::error_text(ParseError::BadChunk)))
+    push(texts, b(&gabbro::error_text(ParseError::BodyTooLarge)))
+    push(texts, b(&gabbro::error_text(ParseError::BadStatusLine)))
+    push(texts, b(&gabbro::error_text(ParseError::Truncated)))
+    std::sort_bytes(&mut texts)
+    for i in 1..len(texts) {
+        let t = &texts[i]
+        if std::bytes_eq(&texts[i - 1], t) || len(t) == 0 {
+            return false
+        }
+    }
+    return gabbro::error_status(ParseError::BadChunk) == 400 && gabbro::error_status(ParseError::BodyTooLarge) == 413 && gabbro::error_status(ParseError::TargetTooLong) == 414 && gabbro::error_status(ParseError::BadExpectation) == 417 && gabbro::error_status(ParseError::HeadTooLarge) == 431 && gabbro::error_status(ParseError::UnsupportedTransferEncoding) == 501 && gabbro::error_status(ParseError::UnsupportedVersion) == 505
+}
+
+// ---------------------------------------------------------------------------
+// Response parser
+// ---------------------------------------------------------------------------
+
+fn response_outcome(text: &str) -> bytes {
+    return outcome(&b(text), gabbro::default_limits(), 1)
+}
+
+fn test_response_with_content_length() -> bool {
+    let d = response_outcome("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhelloHTTP/1.1")
+    return is(&d, "complete m= t= p= q= h= v=1 s=200 r=OK cl=5 chunked=0 keep=1 expect=0 started=1 [Content-Type=text/plain][Content-Length=5] trailer= body=hello used=69")
+}
+
+fn test_response_reason_with_spaces() -> bool {
+    let m = reply("HTTP/1.1 404 Not Found At All\r\nContent-Length: 0\r\n\r\n")
+    var reason: bytes = seq_new()
+    gabbro::msg_reason(&m, &mut reason)
+    return done(&m) && gabbro::msg_status(&m) == 404 && is(&reason, "Not Found At All")
+}
+
+fn test_response_without_reason() -> bool {
+    let a = reply("HTTP/1.1 204\r\n\r\n")
+    let c = reply("HTTP/1.1 204 \r\n\r\n")
+    return done(&a) && gabbro::msg_status(&a) == 204 && done(&c) && gabbro::msg_status(&c) == 204
+}
+
+fn test_response_http_1_0() -> bool {
+    let m = reply("HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\nx")
+    return done(&m) && gabbro::msg_minor(&m) == 0 && !gabbro::msg_keep_alive(&m)
+}
+
+fn test_response_http_1_0_keep_alive() -> bool {
+    let m = reply("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx")
+    return done(&m) && gabbro::msg_keep_alive(&m)
+}
+
+fn bad_status_line(text: &str) -> bool {
+    let d = response_outcome(text)
+    return starts(&d, "malformed status line m=")
+}
+
+fn test_status_line_two_digit_code() -> bool {
+    return bad_status_line("HTTP/1.1 20 OK\r\n\r\n")
+}
+
+fn test_status_line_four_digit_code() -> bool {
+    return bad_status_line("HTTP/1.1 2000 OK\r\n\r\n")
+}
+
+fn test_status_line_code_below_100() -> bool {
+    return bad_status_line("HTTP/1.1 099 Low\r\n\r\n")
+}
+
+fn test_status_line_other_protocol() -> bool {
+    return bad_status_line("ICY 200 OK\r\n\r\n") && bad_status_line("HTTP/2 200 OK\r\n\r\n") && bad_status_line("HTTP/2.0 200 OK\r\n\r\n")
+}
+
+fn test_status_line_letters_in_code() -> bool {
+    return bad_status_line("HTTP/1.1 2x0 OK\r\n\r\n")
+}
+
+fn test_status_line_missing_space() -> bool {
+    return bad_status_line("HTTP/1.1200 OK\r\n\r\n") && bad_status_line("HTTP/1.1 200OK\r\n\r\n")
+}
+
+fn test_status_line_control_byte_in_reason() -> bool {
+    return bad_status_line("HTTP/1.1 200 O\x01K\r\n\r\n")
+}
+
+fn test_response_leading_empty_line() -> bool {
+    return bad_status_line("\r\nHTTP/1.1 200 OK\r\n\r\n")
+}
+
+fn test_response_bare_lf() -> bool {
+    let d = response_outcome("HTTP/1.1 200 OK\nContent-Length: 0\n\n")
+    return starts(&d, "line not ended by CRLF m=")
+}
+
+fn test_response_chunked() -> bool {
+    let d = response_outcome("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: t\r\n\r\n")
+    return starts(&d, "complete m= ") && has(&d, " chunked=1 keep=1 ") && has(&d, " trailer=t body=Wikipedia used=")
+}
+
+fn test_response_until_close() -> bool {
+    var m = gabbro::response_parser(gabbro::default_limits(), false)
+    let a = gabbro::feed(&mut m, &b("HTTP/1.1 200 OK\r\nServer: x\r\n\r\nsome "))
+    let mid = is(&b(&phase_text(&m)), "body") && !gabbro::msg_keep_alive(&m)
+    let c = gabbro::feed(&mut m, &b("bytes"))
+    gabbro::finish(&mut m)
+    return mid && done(&m) && is(&body_of(&m), "some bytes") && gabbro::msg_content_length(&m) == -1
+}
+
+fn test_response_until_close_splits_agree() -> bool {
+    let d = response_outcome("HTTP/1.0 200 OK\r\n\r\nall of this is body\r\n\r\n")
+    return starts(&d, "body m= ") && has(&d, " body=all of this is body\r\n\r\n used=42")
+}
+
+fn test_response_until_close_over_max_body() -> bool {
+    var l = gabbro::default_limits()
+    l.max_body = 4
+    let d = outcome(&b("HTTP/1.1 200 OK\r\n\r\n12345"), l, 1)
+    return starts(&d, "body too large m=")
+}
+
+fn test_response_204_has_no_body() -> bool {
+    let d = response_outcome("HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\nhello")
+    return starts(&d, "complete m= ") && has(&d, " body= used=46")
+}
+
+fn test_response_304_has_no_body() -> bool {
+    let d = response_outcome("HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\nHTTP/")
+    return starts(&d, "complete m= ") && has(&d, " body= used=48")
+}
+
+fn test_response_1xx_has_no_body() -> bool {
+    // 100 Continue, then the final response.
+    let input = b("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    var m = gabbro::response_parser(gabbro::default_limits(), false)
+    let a = gabbro::feed(&mut m, &input)
+    let first = done(&m) && gabbro::msg_status(&m) == 100 && a == 25
+    gabbro::reset(&mut m)
+    let c = gabbro::feed(&mut m, input[a:len(input)])
+    return first && done(&m) && gabbro::msg_status(&m) == 200 && is(&body_of(&m), "ok")
+}
+
+fn test_response_to_head_has_no_body() -> bool {
+    let d = outcome(&b("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHTTP/"), gabbro::default_limits(), 2)
+    return starts(&d, "complete m= ") && has(&d, " cl=5 ") && has(&d, " body= used=38")
+}
+
+fn test_set_head_request() -> bool {
+    var m = gabbro::response_parser(gabbro::default_limits(), false)
+    gabbro::set_head_request(&mut m, true)
+    let a = gabbro::feed(&mut m, &b("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"))
+    let first = done(&m)
+    gabbro::reset(&mut m)
+    gabbro::set_head_request(&mut m, false)
+    let c = gabbro::feed(&mut m, &b("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"))
+    return first && done(&m) && is(&body_of(&m), "x")
+}
+
+fn test_response_obs_fold_is_unfolded() -> bool {
+    // RFC 9112 5.2: a client replaces a fold with a space.
+    let d = response_outcome("HTTP/1.1 200 OK\r\nX-Long: one\r\n  two\r\n\tthree  \r\nContent-Length: 0\r\n\r\n")
+    return starts(&d, "complete m= ") && has(&d, "[X-Long=one two three][Content-Length=0]")
+}
+
+fn test_response_obs_fold_after_empty_value() -> bool {
+    let m = reply("HTTP/1.1 200 OK\r\nX:\r\n folded\r\nY: 1\r\n   \r\nContent-Length: 0\r\n\r\n")
+    return done(&m) && is(&field(&m, "x"), "folded") && is(&field(&m, "y"), "1")
+}
+
+fn test_response_obs_fold_cannot_change_framing() -> bool {
+    // "Content-Length: 1" folded with " 0" must not be read as 1 or as 10.
+    let d = response_outcome("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n 0\r\n\r\n0123456789")
+    return starts(&d, "malformed Content-Length m=")
+}
+
+fn test_response_obs_fold_before_any_header() -> bool {
+    let d = response_outcome("HTTP/1.1 200 OK\r\n folded\r\n\r\n")
+    return starts(&d, "obsolete line folding m=")
+}
+
+fn test_response_with_both_lengths() -> bool {
+    let d = response_outcome("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    return starts(&d, "both Content-Length and Transfer-Encoding m=")
+}
+
+fn test_response_with_unknown_coding() -> bool {
+    let d = response_outcome("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n")
+    let e = response_outcome("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n")
+    return starts(&d, "malformed Transfer-Encoding m=") && starts(&e, "unsupported transfer coding m=")
+}
+
+fn test_response_duplicate_content_length() -> bool {
+    let d = response_outcome("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc")
+    return starts(&d, "duplicate Content-Length m=")
+}
+
+fn test_response_connection_close() -> bool {
+    let m = reply("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    return done(&m) && !gabbro::msg_keep_alive(&m)
+}
+
+fn test_response_truncated_body() -> bool {
+    var m = gabbro::response_parser(gabbro::default_limits(), false)
+    let a = gabbro::feed(&mut m, &b("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"))
+    gabbro::finish(&mut m)
+    return is(&b(&phase_text(&m)), "message truncated")
+}
+
+fn test_request_accessors_are_empty_for_a_response() -> bool {
+    let m = reply("HTTP/1.1 200 OK\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+    var out: bytes = seq_new()
+    gabbro::msg_method(&m, &mut out)
+    gabbro::msg_target(&m, &mut out)
+    gabbro::msg_path(&m, &mut out)
+    gabbro::msg_query(&m, &mut out)
+    return done(&m) && len(out) == 0 && !gabbro::msg_host(&m, &mut out) && !gabbro::msg_method_is(&m, "")
+}
+
+// ---------------------------------------------------------------------------
+// Percent-decoding and query strings
+// ---------------------------------------------------------------------------
+
+fn decoded(text: &str) -> bytes {
+    var out: bytes = seq_new()
+    if !gabbro::percent_decode(&b(text), &mut out) {
+        return b("<bad>")
+    }
+    return out
+}
+
+fn test_percent_decode() -> bool {
+    return is(&decoded("a%20b%2Fc%7e%7E"), "a b/c~~") && is(&decoded(""), "") && is(&decoded("plain+text"), "plain+text") && is(&decoded("%41%42%43"), "ABC")
+}
+
+fn test_percent_decode_any_byte() -> bool {
+    let d = decoded("%00%ff%0D%0a")
+    return len(d) == 4 && d[0] == 0 && d[1] == 255 && d[2] == 13 && d[3] == 10
+}
+
+fn test_percent_decode_malformed() -> bool {
+    var out = b("kept")
+    let bad = gabbro::percent_decode(&b("ok%2"), &mut out)
+    return !bad && is(&out, "kept") && is(&decoded("%"), "<bad>") && is(&decoded("%g0"), "<bad>") && is(&decoded("%0g"), "<bad>") && is(&decoded("abc%"), "<bad>") && is(&decoded("%%41"), "<bad>")
+}
+
+fn pair(query: &str, index: i32) -> bytes {
+    var name: bytes = seq_new()
+    var value: bytes = seq_new()
+    if !gabbro::query_pair(&b(query), index, &mut name, &mut value) {
+        return b("<none>")
+    }
+    push(name, '=')
+    std::append_bytes(&mut name, &value)
+    return name
+}
+
+fn test_query_pairs_in_order() -> bool {
+    return is(&pair("a=1&b=2&c=3", 0), "a=1") && is(&pair("a=1&b=2&c=3", 1), "b=2") && is(&pair("a=1&b=2&c=3", 2), "c=3") && is(&pair("a=1&b=2&c=3", 3), "<none>")
+}
+
+fn test_query_pair_decoding() -> bool {
+    return is(&pair("full+name=J%C3%BCrgen+M%2E&x", 0), "full name=Jürgen M.") && is(&pair("a%3Db=c%26d", 0), "a=b=c&d")
+}
+
+fn test_query_pair_without_value() -> bool {
+    return is(&pair("flag&k=", 0), "flag=") && is(&pair("flag&k=", 1), "k=") && is(&pair("=v", 0), "=v")
+}
+
+fn test_query_pair_value_with_equals() -> bool {
+    return is(&pair("expr=a=b=c", 0), "expr=a=b=c")
+}
+
+fn test_query_empty_pairs_are_skipped() -> bool {
+    return is(&pair("&&a=1&&&b=2&", 0), "a=1") && is(&pair("&&a=1&&&b=2&", 1), "b=2") && is(&pair("&&a=1&&&b=2&", 2), "<none>") && is(&pair("", 0), "<none>") && is(&pair("&", 0), "<none>")
+}
+
+fn test_query_malformed_escape_is_kept() -> bool {
+    return is(&pair("a=100%&b=%zz%4", 0), "a=100%") && is(&pair("a=100%&b=%zz%4", 1), "b=%zz%4")
+}
+
+fn test_query_pair_negative_index() -> bool {
+    return is(&pair("a=1", -1), "<none>")
+}
+
+fn test_query_get() -> bool {
+    var out: bytes = seq_new()
+    let q = b("q=caves+and+rocks&page=2&q=second&empty=")
+    let found = gabbro::query_get(&q, "q", &mut out)
+    var page: bytes = seq_new()
+    let p = gabbro::query_get(&q, "page", &mut page)
+    var empty = b("x")
+    let e = gabbro::query_get(&q, "empty", &mut empty)
+    var missing = b("y")
+    let m = gabbro::query_get(&q, "pag", &mut missing)
+    return found && is(&out, "caves and rocks") && p && is(&page, "2") && e && is(&empty, "x") && !m && is(&missing, "y")
+}
+
+fn test_query_get_encoded_name() -> bool {
+    var out: bytes = seq_new()
+    return gabbro::query_get(&b("first%20name=a"), "first name", &mut out) && is(&out, "a")
+}
+
+// ---------------------------------------------------------------------------
+// Writing responses
+// ---------------------------------------------------------------------------
+
+fn to_11() -> ReplyTo {
+    return ReplyTo { minor: 1, head: false, keep_alive: true }
+}
+
+fn encoded(r: &Response, to: ReplyTo, body: &str) -> bytes {
+    var out: bytes = seq_new()
+    let keep = gabbro::encode_response(&mut out, r, to, &b(body))
+    return out
+}
+
+fn test_reason_phrases() -> bool {
+    return is(&b(&gabbro::reason_phrase(200)), "OK") && is(&b(&gabbro::reason_phrase(404)), "Not Found") && is(&b(&gabbro::reason_phrase(100)), "Continue") && is(&b(&gabbro::reason_phrase(413)), "Content Too Large") && is(&b(&gabbro::reason_phrase(431)), "Request Header Fields Too Large") && is(&b(&gabbro::reason_phrase(505)), "HTTP Version Not Supported") && is(&b(&gabbro::reason_phrase(511)), "Network Authentication Required")
+}
+
+fn test_reason_phrase_for_every_registered_code() -> bool {
+    // The IANA registry as of RFC 9110, without the unused 306 and 418.
+    let codes = [100, 101, 102, 103, 200, 201, 202, 203, 204, 205, 206, 207, 208, 226, 300, 301, 302, 303, 304, 305, 307, 308, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 421, 422, 423, 424, 425, 426, 428, 429, 431, 451, 500, 501, 502, 503, 504, 505, 506, 507, 508, 510, 511]
+    var registered = 0
+    for code in 0..1000 {
+        let phrase = gabbro::reason_phrase(code)
+        if len(phrase) > 0 {
+            registered = registered + 1
+        }
+    }
+    for code in codes {
+        let phrase = gabbro::reason_phrase(code)
+        if len(phrase) == 0 {
+            return false
+        }
+    }
+    return registered == 61
+}
+
+fn test_reason_phrase_unknown_code() -> bool {
+    return is(&b(&gabbro::reason_phrase(299)), "") && is(&b(&gabbro::reason_phrase(0)), "") && is(&b(&gabbro::reason_phrase(-1)), "") && is(&b(&gabbro::reason_phrase(418)), "")
+}
+
+fn test_encode_simple_response() -> bool {
+    var r = gabbro::response(200)
+    let h = gabbro::add_header_str(&mut r, "Content-Type", "text/plain")
+    return h && is(&encoded(&r, to_11(), "hello"), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello")
+}
+
+fn test_encode_empty_body_has_content_length_zero() -> bool {
+    let r = gabbro::response(200)
+    return is(&encoded(&r, to_11(), ""), "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+}
+
+fn test_encode_unregistered_status() -> bool {
+    let r = gabbro::response(299)
+    return is(&encoded(&r, to_11(), "x"), "HTTP/1.1 299 \r\nContent-Length: 1\r\n\r\nx")
+}
+
+fn test_response_status_out_of_range_is_500() -> bool {
+    return gabbro::response_status(&gabbro::response(99)) == 500 && gabbro::response_status(&gabbro::response(1000)) == 500 && gabbro::response_status(&gabbro::response(-200)) == 500 && gabbro::response_status(&gabbro::response(999)) == 999 && gabbro::response_status(&gabbro::response(100)) == 100
+}
+
+fn test_encode_connection_close_when_not_kept() -> bool {
+    let r = gabbro::response(200)
+    let to = ReplyTo { minor: 1, head: false, keep_alive: false }
+    var out: bytes = seq_new()
+    let keep = gabbro::encode_response(&mut out, &r, to, &b("x"))
+    return !keep && is(&out, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+}
+
+fn test_encode_set_close() -> bool {
+    var r = gabbro::response(200)
+    gabbro::set_close(&mut r)
+    var out: bytes = seq_new()
+    let keep = gabbro::encode_response(&mut out, &r, to_11(), &b("x"))
+    return !keep && has(&out, "\r\nConnection: close\r\n")
+}
+
+fn test_encode_keep_alive_for_http_1_0() -> bool {
+    let r = gabbro::response(200)
+    let to = ReplyTo { minor: 0, head: false, keep_alive: true }
+    var out: bytes = seq_new()
+    let keep = gabbro::encode_response(&mut out, &r, to, &b("x"))
+    return keep && is(&out, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\nx")
+}
+
+fn test_encode_head_request_keeps_length_drops_body() -> bool {
+    let r = gabbro::response(200)
+    let to = ReplyTo { minor: 1, head: true, keep_alive: true }
+    return is(&encoded(&r, to, "hello"), "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+}
+
+fn test_encode_204_has_no_length_and_no_body() -> bool {
+    // RFC 9110 8.6: no Content-Length in a 204.
+    let r = gabbro::response(204)
+    return is(&encoded(&r, to_11(), "ignored"), "HTTP/1.1 204 No Content\r\n\r\n")
+}
+
+fn test_encode_304_has_no_length_and_no_body() -> bool {
+    var r = gabbro::response(304)
+    let h = gabbro::add_header_str(&mut r, "ETag", "\"v1\"")
+    return is(&encoded(&r, to_11(), "ignored"), "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n")
+}
+
+fn test_encode_1xx_has_no_length() -> bool {
+    let r = gabbro::response(103)
+    return is(&encoded(&r, to_11(), "ignored"), "HTTP/1.1 103 Early Hints\r\n\r\n")
+}
+
+fn test_encode_head_unknown_length_is_chunked() -> bool {
+    let r = gabbro::response(200)
+    var out: bytes = seq_new()
+    let keep = gabbro::encode_head(&mut out, &r, to_11(), -1)
+    return keep && is(&out, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+}
+
+fn test_encode_head_unknown_length_for_http_1_0_closes() -> bool {
+    let r = gabbro::response(200)
+    let to = ReplyTo { minor: 0, head: false, keep_alive: true }
+    var out: bytes = seq_new()
+    let keep = gabbro::encode_head(&mut out, &r, to, -1)
+    return !keep && is(&out, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+}
+
+fn test_encode_head_204_unknown_length_is_not_chunked() -> bool {
+    let r = gabbro::response(204)
+    var out: bytes = seq_new()
+    let keep = gabbro::encode_head(&mut out, &r, to_11(), -1)
+    return keep && is(&out, "HTTP/1.1 204 No Content\r\n\r\n")
+}
+
+fn test_encode_head_known_length() -> bool {
+    let r = gabbro::response(206)
+    var out: bytes = seq_new()
+    let keep = gabbro::encode_head(&mut out, &r, to_11(), 123456789012)
+    return keep && is(&out, "HTTP/1.1 206 Partial Content\r\nContent-Length: 123456789012\r\n\r\n")
+}
+
+fn test_add_header_keeps_order_and_repeats() -> bool {
+    var r = gabbro::response(200)
+    let a = gabbro::add_header_str(&mut r, "Set-Cookie", "a=1")
+    let c = gabbro::add_header_str(&mut r, "X-B", "2")
+    let d = gabbro::add_header_str(&mut r, "Set-Cookie", "c=3")
+    return a && c && d && is(&encoded(&r, to_11(), ""), "HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nX-B: 2\r\nSet-Cookie: c=3\r\nContent-Length: 0\r\n\r\n")
+}
+
+fn test_add_header_refuses_crlf_injection() -> bool {
+    var r = gabbro::response(200)
+    let a = gabbro::add_header_str(&mut r, "Location", "/x\r\nSet-Cookie: evil=1")
+    let c = gabbro::add_header_str(&mut r, "X", "a\nb")
+    let d = gabbro::add_header_str(&mut r, "X", "a\rb")
+    let e = gabbro::add_header_str(&mut r, "X", "a\0b")
+    let f = gabbro::add_header_str(&mut r, "X", "a\x7fb")
+    return !a && !c && !d && !e && !f && is(&encoded(&r, to_11(), ""), "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+}
+
+fn test_add_header_refuses_bad_names() -> bool {
+    var r = gabbro::response(200)
+    let a = gabbro::add_header_str(&mut r, "", "v")
+    let c = gabbro::add_header_str(&mut r, "X Y", "v")
+    let d = gabbro::add_header_str(&mut r, "X:", "v")
+    let e = gabbro::add_header_str(&mut r, "X\r\nY", "v")
+    let f = gabbro::add_header_str(&mut r, "Naïve", "v")
+    return !a && !c && !d && !e && !f && is(&encoded(&r, to_11(), ""), "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+}
+
+fn test_add_header_refuses_framing_headers() -> bool {
+    var r = gabbro::response(200)
+    let a = gabbro::add_header_str(&mut r, "Content-Length", "999")
+    let c = gabbro::add_header_str(&mut r, "transfer-encoding", "chunked")
+    let d = gabbro::add_header_str(&mut r, "CONNECTION", "keep-alive")
+    return !a && !c && !d && is(&encoded(&r, to_11(), "ab"), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab")
+}
+
+fn test_add_header_allows_tabs_and_high_bytes() -> bool {
+    var r = gabbro::response(200)
+    var value = b("a\tb ")
+    push(value, 200)
+    let ok = gabbro::add_header(&mut r, "X-Raw", &value)
+    let out = encoded(&r, to_11(), "")
+    return ok && has(&out, "X-Raw: a\tb ") && out[28] == 200
+}
+
+fn chunk_of(n: i32) -> bytes {
+    var data: bytes = seq_new()
+    for i in 0..n {
+        push(data, 'x')
+    }
+    var out: bytes = seq_new()
+    gabbro::encode_chunk(&mut out, &data)
+    return out
+}
+
+fn test_encode_chunk_sizes_in_hex() -> bool {
+    return is(&chunk_of(1), "1\r\nx\r\n") && std::bytes_starts_with_str(&chunk_of(10), "a\r\n") && std::bytes_starts_with_str(&chunk_of(15), "f\r\n") && std::bytes_starts_with_str(&chunk_of(16), "10\r\n") && std::bytes_starts_with_str(&chunk_of(255), "ff\r\n") && std::bytes_starts_with_str(&chunk_of(4096), "1000\r\n") && std::bytes_starts_with_str(&chunk_of(65537), "10001\r\n") && std::bytes_starts_with_str(&chunk_of(1048576), "100000\r\n")
+}
+
+fn test_encode_empty_chunk_writes_nothing() -> bool {
+    // A zero-length chunk would end the body.
+    return is(&chunk_of(0), "")
+}
+
+fn test_encode_last_chunk() -> bool {
+    var out = b("x")
+    gabbro::encode_last_chunk(&mut out)
+    return is(&out, "x0\r\n\r\n")
+}
+
+fn test_encoded_response_parses_back() -> bool {
+    var r = gabbro::response(201)
+    let a = gabbro::add_header_str(&mut r, "Location", "/things/7")
+    let c = gabbro::add_header_str(&mut r, "X-Empty", "")
+    let wire = encoded(&r, ReplyTo { minor: 1, head: false, keep_alive: false }, "created\n")
+    let d = outcome(&wire, gabbro::default_limits(), 1)
+    return is(&d, "complete m= t= p= q= h= v=1 s=201 r=Created cl=8 chunked=0 keep=0 expect=0 started=1 [Location=/things/7][X-Empty=][Content-Length=8][Connection=close] trailer= body=created\n used=102")
+}
+
+fn test_chunked_response_parses_back() -> bool {
+    let r = gabbro::response(200)
+    var wire: bytes = seq_new()
+    let keep = gabbro::encode_head(&mut wire, &r, to_11(), -1)
+    var want: bytes = seq_new()
+    for i in 0..40 {
+        var piece: bytes = seq_new()
+        for k in 0..i * 37 {
+            push(piece, ((i + k) % 256) as u8)
+        }
+        gabbro::encode_chunk(&mut wire, &piece)
+        std::append_bytes(&mut want, &piece)
+    }
+    gabbro::encode_last_chunk(&mut wire)
+    var m = gabbro::response_parser(gabbro::default_limits(), false)
+    let used = gabbro::feed(&mut m, &wire)
+    return done(&m) && used == len(wire) && std::bytes_eq(&m.body, &want) && gabbro::msg_keep_alive(&m)
+}
+
+fn test_reply_to_a_parsed_request() -> bool {
+    let head = request("HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    let get = request("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    let a = gabbro::reply_to(&head)
+    let c = gabbro::reply_to(&get)
+    return a.minor == 0 && a.head && a.keep_alive && c.minor == 1 && !c.head && !c.keep_alive
+}
+
+fn date(seconds: i64) -> bytes {
+    var out: bytes = seq_new()
+    if !gabbro::format_http_date(seconds, &mut out) {
+        return b("<none>")
+    }
+    return out
+}
+
+fn test_http_date_rfc_example() -> bool {
+    // RFC 9110 5.6.7.
+    return is(&date(784111777), "Sun, 06 Nov 1994 08:49:37 GMT")
+}
+
+fn test_http_date_epoch_and_limits() -> bool {
+    return is(&date(0), "Thu, 01 Jan 1970 00:00:00 GMT") && is(&date(253402300799), "Fri, 31 Dec 9999 23:59:59 GMT") && is(&date(-1), "<none>") && is(&date(253402300800), "<none>")
+}
+
+fn test_http_date_leap_years() -> bool {
+    return is(&date(1709164800), "Thu, 29 Feb 2024 00:00:00 GMT") && is(&date(951782400), "Tue, 29 Feb 2000 00:00:00 GMT") && is(&date(4107542400), "Mon, 01 Mar 2100 00:00:00 GMT") && is(&date(1798761599), "Thu, 31 Dec 2026 23:59:59 GMT") && is(&date(1798761600), "Fri, 01 Jan 2027 00:00:00 GMT")
+}
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+
+// Match and describe: "3 id=7 path=a/b", "405" or "404".
+fn routed(r: &Router, method: &str, path: &str) -> bytes {
+    var p = gabbro::params_new()
+    var out: bytes = seq_new()
+    match gabbro::route_match(r, &b(method), &b(path), &mut p) {
+        Found(id) => {
+            std::append_i64_decimal(&mut out, id as i64)
+            for i in 0..len(p.names) {
+                push(out, ' ')
+                std::append_bytes(&mut out, &p.names[i])
+                push(out, '=')
+                std::append_bytes(&mut out, &p.values[i])
+            }
+        }
+        MethodNotAllowed => { std::append_str(&mut out, "405") }
+        NotFound => { std::append_str(&mut out, "404") }
+    }
+    return out
+}
+
+fn sample_router(lenient: bool) -> Router {
+    var r = gabbro::router_new(lenient)
+    let a = gabbro::add_route(&mut r, "GET /")
+    let c = gabbro::add_route(&mut r, "GET /users")
+    let d = gabbro::add_route(&mut r, "POST /users")
+    let e = gabbro::add_route(&mut r, "GET /users/:id")
+    let f = gabbro::add_route(&mut r, "GET /users/me")
+    let g = gabbro::add_route(&mut r, "GET /users/:id/files/*path")
+    let h = gabbro::add_route(&mut r, "DELETE /users/:id")
+    let i = gabbro::add_route(&mut r, "GET /static/*rest")
+    return r
+}
+
+fn test_route_ids_count_from_zero() -> bool {
+    var r = gabbro::router_new(false)
+    return gabbro::add_route(&mut r, "GET /a") == 0 && gabbro::add_route(&mut r, "GET /b") == 1 && gabbro::add_route(&mut r, "POST /a") == 2
+}
+
+fn test_route_static() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "/"), "0") && is(&routed(&r, "GET", "/users"), "1") && is(&routed(&r, "POST", "/users"), "2")
+}
+
+fn test_route_param() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "/users/42"), "3 id=42") && is(&routed(&r, "DELETE", "/users/abc"), "6 id=abc")
+}
+
+fn test_route_static_beats_param() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "/users/me"), "4") && is(&routed(&r, "GET", "/users/me2"), "3 id=me2")
+}
+
+fn test_route_wildcard_captures_the_rest() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "/users/7/files/a/b/c.txt"), "5 id=7 path=a/b/c.txt") && is(&routed(&r, "GET", "/static/css/site.css"), "7 rest=css/site.css") && is(&routed(&r, "GET", "/static/"), "7 rest=")
+}
+
+fn test_route_wildcard_needs_a_segment_when_strict() -> bool {
+    let strict = sample_router(false)
+    let lenient = sample_router(true)
+    return is(&routed(&strict, "GET", "/static"), "404") && is(&routed(&lenient, "GET", "/static"), "7 rest=") && is(&routed(&lenient, "GET", "/static/"), "7 rest=")
+}
+
+fn test_route_not_found() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "/nope"), "404") && is(&routed(&r, "GET", "/users/1/2"), "404") && is(&routed(&r, "GET", "/users/1/files"), "404")
+}
+
+fn test_route_method_not_allowed() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "PUT", "/users"), "405") && is(&routed(&r, "POST", "/users/9"), "405") && is(&routed(&r, "POST", "/static/x"), "405") && is(&routed(&r, "PUT", "/nope"), "404")
+}
+
+fn allow(r: &Router, path: &str) -> bytes {
+    var out: bytes = seq_new()
+    gabbro::allowed_methods(r, &b(path), &mut out)
+    return out
+}
+
+fn test_allowed_methods() -> bool {
+    let r = sample_router(false)
+    return is(&allow(&r, "/users"), "GET, POST, HEAD") && is(&allow(&r, "/users/9"), "GET, DELETE, HEAD") && is(&allow(&r, "/nope"), "")
+}
+
+fn test_allowed_methods_with_explicit_head() -> bool {
+    var r = gabbro::router_new(false)
+    let a = gabbro::add_route(&mut r, "HEAD /x")
+    let c = gabbro::add_route(&mut r, "GET /x")
+    let d = gabbro::add_route(&mut r, "PUT /y")
+    return is(&allow(&r, "/x"), "HEAD, GET") && is(&allow(&r, "/y"), "PUT")
+}
+
+fn test_route_head_uses_get() -> bool {
+    var r = sample_router(false)
+    let own = gabbro::add_route(&mut r, "HEAD /users")
+    return is(&routed(&r, "HEAD", "/"), "0") && is(&routed(&r, "HEAD", "/users/5"), "3 id=5") && is(&routed(&r, "HEAD", "/users"), "8")
+}
+
+fn test_route_any_method() -> bool {
+    var r = gabbro::router_new(false)
+    let a = gabbro::add_route(&mut r, "* /any")
+    let c = gabbro::add_route(&mut r, "GET /any")
+    return is(&routed(&r, "GET", "/any"), "1") && is(&routed(&r, "PATCH", "/any"), "0") && is(&routed(&r, "HEAD", "/any"), "1") && is(&allow(&r, "/any"), "GET, HEAD")
+}
+
+fn test_route_method_is_case_sensitive() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "get", "/users"), "405")
+}
+
+fn test_route_path_is_case_sensitive() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "/Users"), "404")
+}
+
+fn test_route_trailing_slash_strict() -> bool {
+    var r = sample_router(false)
+    let dir = gabbro::add_route(&mut r, "GET /dir/")
+    return is(&routed(&r, "GET", "/users/"), "404") && is(&routed(&r, "GET", "/dir/"), "8") && is(&routed(&r, "GET", "/dir"), "404")
+}
+
+fn test_route_trailing_slash_lenient() -> bool {
+    var r = sample_router(true)
+    let dir = gabbro::add_route(&mut r, "GET /dir/")
+    let again = gabbro::add_route(&mut r, "GET /dir")
+    return is(&routed(&r, "GET", "/users/"), "1") && is(&routed(&r, "GET", "/users/3/"), "3 id=3") && is(&routed(&r, "GET", "/dir"), "8") && is(&routed(&r, "GET", "/dir/"), "8") && again == -1 && is(&routed(&r, "GET", "/users//"), "404")
+}
+
+fn test_route_empty_segment_is_not_a_param() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "/users//files/x"), "404") && is(&routed(&r, "GET", "//"), "404")
+}
+
+fn test_route_params_are_percent_decoded() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "/users/J%C3%BCrgen%20M"), "3 id=Jürgen M") && is(&routed(&r, "GET", "/%75sers/1"), "3 id=1")
+}
+
+fn test_route_encoded_slash_stays_in_its_segment() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "/users/a%2Fb"), "3 id=a/b") && is(&routed(&r, "GET", "/users/1/files/x%2Fy/z"), "5 id=1 path=x/y/z")
+}
+
+fn test_route_malformed_escape_is_not_found() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "/users/%zz"), "404") && is(&routed(&r, "GET", "/users/%4"), "404")
+}
+
+fn test_route_path_without_leading_slash() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "users"), "404") && is(&routed(&r, "GET", ""), "404") && is(&routed(&r, "OPTIONS", "*"), "404") && is(&allow(&r, "users"), "")
+}
+
+fn test_route_dot_segments_are_ordinary() -> bool {
+    let r = sample_router(false)
+    return is(&routed(&r, "GET", "/users/../users"), "404") && is(&routed(&r, "GET", "/users/.."), "3 id=..")
+}
+
+fn test_route_backtracks_from_a_static_dead_end() -> bool {
+    var r = gabbro::router_new(false)
+    let a = gabbro::add_route(&mut r, "GET /a/b/x")
+    let c = gabbro::add_route(&mut r, "GET /a/:p/y")
+    let d = gabbro::add_route(&mut r, "GET /a/*rest")
+    return is(&routed(&r, "GET", "/a/b/x"), "0") && is(&routed(&r, "GET", "/a/b/y"), "1 p=b") && is(&routed(&r, "GET", "/a/b/z"), "2 rest=b/z") && is(&routed(&r, "GET", "/a/b"), "2 rest=b")
+}
+
+fn test_route_backtracks_over_methods() -> bool {
+    // The literal branch exists for the path but not for the method: the
+    // parameter branch that has the method wins over a 405.
+    var r = gabbro::router_new(false)
+    let a = gabbro::add_route(&mut r, "POST /items/new")
+    let c = gabbro::add_route(&mut r, "GET /items/:id")
+    return is(&routed(&r, "GET", "/items/new"), "1 id=new") && is(&routed(&r, "POST", "/items/new"), "0") && is(&routed(&r, "POST", "/items/7"), "405") && is(&allow(&r, "/items/new"), "POST, GET, HEAD")
+}
+
+fn test_route_param_beats_wildcard() -> bool {
+    var r = gabbro::router_new(false)
+    let a = gabbro::add_route(&mut r, "GET /f/*all")
+    let c = gabbro::add_route(&mut r, "GET /f/:one")
+    return is(&routed(&r, "GET", "/f/x"), "1 one=x") && is(&routed(&r, "GET", "/f/x/y"), "0 all=x/y")
+}
+
+fn test_route_several_params_in_order() -> bool {
+    var r = gabbro::router_new(false)
+    let a = gabbro::add_route(&mut r, "GET /:a/:b/:c")
+    var p = gabbro::params_new()
+    var found = false
+    match gabbro::route_match(&r, &b("GET"), &b("/1/2/3"), &mut p) {
+        Found(id) => { found = id == 0 }
+        _ => { }
+    }
+    var c: bytes = seq_new()
+    var a2: bytes = seq_new()
+    var none = b("kept")
+    return found && gabbro::param_count(&p) == 3 && gabbro::param(&p, "c", &mut c) && is(&c, "3") && gabbro::param(&p, "a", &mut a2) && is(&a2, "1") && !gabbro::param(&p, "d", &mut none) && is(&none, "kept")
+}
+
+fn test_route_params_are_cleared_by_each_match() -> bool {
+    let r = sample_router(false)
+    var p = gabbro::params_new()
+    var ok = true
+    match gabbro::route_match(&r, &b("GET"), &b("/users/9"), &mut p) {
+        Found(id) => { ok = gabbro::param_count(&p) == 1 }
+        _ => { ok = false }
+    }
+    match gabbro::route_match(&r, &b("GET"), &b("/nope"), &mut p) {
+        NotFound => { }
+        _ => { ok = false }
+    }
+    var out: bytes = seq_new()
+    return ok && gabbro::param_count(&p) == 0 && !gabbro::param(&p, "id", &mut out)
+}
+
+fn test_route_same_shape_different_param_names() -> bool {
+    var r = gabbro::router_new(false)
+    let a = gabbro::add_route(&mut r, "GET /u/:id")
+    let c = gabbro::add_route(&mut r, "PUT /u/:user")
+    let dup = gabbro::add_route(&mut r, "GET /u/:other")
+    return a == 0 && c == 1 && dup == -1 && is(&routed(&r, "GET", "/u/5"), "0 id=5") && is(&routed(&r, "PUT", "/u/5"), "1 user=5")
+}
+
+fn test_add_route_rejects_malformed_specs() -> bool {
+    var r = gabbro::router_new(false)
+    let bad = gabbro::add_route(&mut r, "GET") == -1 && gabbro::add_route(&mut r, "") == -1 && gabbro::add_route(&mut r, " /x") == -1 && gabbro::add_route(&mut r, "GET x") == -1 && gabbro::add_route(&mut r, "GET /a b") == -1 && gabbro::add_route(&mut r, "GET /a?b") == -1 && gabbro::add_route(&mut r, "GET /a#b") == -1 && gabbro::add_route(&mut r, "G(T /a") == -1 && gabbro::add_route(&mut r, "GET  /a") == -1
+    let params = gabbro::add_route(&mut r, "GET /a/:") == -1 && gabbro::add_route(&mut r, "GET /a/*") == -1 && gabbro::add_route(&mut r, "GET /a/:b-c") == -1 && gabbro::add_route(&mut r, "GET /a/*rest/more") == -1
+    // Nothing was registered by the failures.
+    return bad && params && gabbro::add_route(&mut r, "GET /a") == 0 && is(&routed(&r, "GET", "/a/x"), "404")
+}
+
+fn test_add_route_rejects_duplicates() -> bool {
+    var r = gabbro::router_new(false)
+    return gabbro::add_route(&mut r, "GET /a/b") == 0 && gabbro::add_route(&mut r, "GET /a/b") == -1 && gabbro::add_route(&mut r, "POST /a/b") == 1 && gabbro::add_route(&mut r, "* /a/b") == 2 && gabbro::add_route(&mut r, "* /a/b") == -1
+}
+
+fn test_route_literal_segment_is_matched_decoded() -> bool {
+    var r = gabbro::router_new(false)
+    let a = gabbro::add_route(&mut r, "GET /a b/c")
+    return a == -1 && gabbro::add_route(&mut r, "GET /caf%C3%A9") == 0 && is(&routed(&r, "GET", "/caf%C3%A9"), "404") && gabbro::add_route(&mut r, "GET /café") == 1 && is(&routed(&r, "GET", "/caf%C3%A9"), "1") && is(&routed(&r, "GET", "/café"), "1")
+}
+
+fn test_route_many_routes() -> bool {
+    var r = gabbro::router_new(false)
+    for i in 0..300 {
+        var spec = b("GET /r")
+        std::append_i64_decimal(&mut spec, i as i64)
+        std::append_str(&mut spec, "/:x")
+        match std::try_to_str(spec) {
+            Ok(s) => {
+                if gabbro::add_route(&mut r, &s) != i {
+                    return false
+                }
+            }
+            Err(e) => { return false }
+        }
+    }
+    return is(&routed(&r, "GET", "/r0/a"), "0 x=a") && is(&routed(&r, "GET", "/r299/z"), "299 x=z") && is(&routed(&r, "GET", "/r300/z"), "404")
+}
+
+fn test_route_deep_path_against_shallow_table() -> bool {
+    let r = sample_router(false)
+    var path: bytes = seq_new()
+    for i in 0..5000 {
+        std::append_str(&mut path, "/users")
+    }
+    var p = gabbro::params_new()
+    var ok = false
+    match gabbro::route_match(&r, &b("GET"), &path, &mut p) {
+        NotFound => { ok = true }
+        _ => { }
+    }
+    return ok
+}
+
+// ---------------------------------------------------------------------------
+// The server, with its clients in the same runtime
+// ---------------------------------------------------------------------------
+
+struct Client {
+    stream: i64,
+    data: bytes,
+    eof: bool,
+    closed: bool,
+}
+
+// A server and what the tests need to remember about it. Client number n
+// has the stream token n + 1; connection ids are far above those.
+struct World {
+    server: Server,
+    port: i32,
+    clients: [Client],
+    parked: [i64],
+    closed: [i64],
+    requests: i32,
+    drains: i32,
+    stopped: bool,
+    big_conn: i64,
+    big_left: i32,
+    big_sent: i32,
+    flags: bytes,
+    log: bytes,
+}
+
+fn runtime() -> Runtime {
+    match basalt::new_runtime() {
+        Ok(rt) => { return rt }
+        Err(e) => {
+            let x = proc::exit_now(90)
+            return runtime()
+        }
+    }
+}
+
+fn world(rt: &mut Runtime, config: Config) -> World {
+    var server = gabbro::new_server(config)
+    var port = 0
+    match gabbro::listen_loopback(&mut server, rt, 0) {
+        Ok(l) => { port = basalt::listener_port(rt, l) }
+        Err(e) => { let x = proc::exit_now(91) }
+    }
+    return World {
+        server: server,
+        port: port,
+        clients: seq_new(),
+        parked: seq_new(),
+        closed: seq_new(),
+        requests: 0,
+        drains: 0,
+        stopped: false,
+        big_conn: 0,
+        big_left: 0,
+        big_sent: 0,
+        flags: seq_new(),
+        log: seq_new(),
+    }
+}
+
+fn sample_routes() -> Router {
+    var router = gabbro::router_new(false)
+    let a = gabbro::add_route(&mut router, "GET /routed/:name")
+    let c = gabbro::add_route(&mut router, "PUT /routed/:name")
+    return router
+}
+
+fn quick() -> Config {
+    var c = gabbro::default_config()
+    c.linger_ms = 50
+    return c
+}
+
+// Connect a new client and return its number.
+fn dial(w: &mut World, rt: &mut Runtime) -> i32 {
+    let n = len(w.clients)
+    var stream: i64 = 0
+    match basalt::connect_loopback(rt, w.port, (n + 1) as i64) {
+        Ok(s) => { stream = s }
+        Err(e) => { let x = proc::exit_now(92) }
+    }
+    push(w.clients, Client { stream: stream, data: seq_new(), eof: false, closed: false })
+    return n
+}
+
+fn say(w: &World, rt: &mut Runtime, client: i32, text: &str) {
+    let ok = basalt::stream_write_str(rt, w.clients[client].stream, text)
+}
+
+fn big_byte(i: i32) -> u8 {
+    return ((i * 7 + i / 251) % 251) as u8
+}
+
+// Continue the body of /big while the output queue is short.
+fn pour(w: &mut World, rt: &mut Runtime) {
+    while w.big_left > 0 && gabbro::pending(&w.server, rt, w.big_conn) < 262144 {
+        var piece: bytes = seq_new()
+        var n = 65536
+        if n > w.big_left {
+            n = w.big_left
+        }
+        for i in 0..n {
+            push(piece, big_byte(w.big_sent + i))
+        }
+        let conn = w.big_conn
+        if !gabbro::write_chunk(&mut w.server, rt, conn, &piece) {
+            w.big_left = 0
+            return
+        }
+        w.big_left = w.big_left - n
+        w.big_sent = w.big_sent + n
+    }
+    if w.big_left == 0 && w.big_conn != 0 {
+        let conn = w.big_conn
+        let e = gabbro::end_response(&mut w.server, rt, conn)
+        w.big_conn = 0
+    }
+}
+
+fn note(w: &mut World, name: &str, value: bool) {
+    flag(&mut w.flags, name, value)
+}
+
+// The application under test: it answers by path.
+fn serve(w: &mut World, rt: &mut Runtime, conn: i64) {
+    w.requests = w.requests + 1
+    let router = sample_routes()
+    var p: bytes = seq_new()
+    gabbro::path(&w.server, conn, &mut p)
+    if is_path(&p, "/") {
+        let ok = gabbro::respond_text(&mut w.server, rt, conn, 200, "ok\n")
+    } else if is_path(&p, "/echo") {
+        var body: bytes = seq_new()
+        gabbro::body(&w.server, conn, &mut body)
+        let ok = gabbro::respond_bytes(&mut w.server, rt, conn, 200, "application/octet-stream", &body)
+    } else if is_path(&p, "/mark") {
+        let early = w.requests < 1000
+        note(w, "early", early)
+        let ok = gabbro::respond_text(&mut w.server, rt, conn, 200, "marked\n")
+    } else if is_path(&p, "/park") {
+        push(w.parked, conn)
+    } else if is_path(&p, "/close") {
+        var r = gabbro::response(200)
+        gabbro::set_close(&mut r)
+        let ok = gabbro::respond(&mut w.server, rt, conn, &r, &b("bye\n"))
+    } else if is_path(&p, "/stream") {
+        let r = gabbro::response(200)
+        let began = gabbro::begin_response(&mut w.server, rt, conn, &r, -1)
+        let c1 = gabbro::write_chunk(&mut w.server, rt, conn, &b("one,"))
+        let c0 = gabbro::write_chunk(&mut w.server, rt, conn, &b(""))
+        let c2 = gabbro::write_chunk(&mut w.server, rt, conn, &b("two,"))
+        let c3 = gabbro::write_chunk(&mut w.server, rt, conn, &b("three"))
+        let twice = gabbro::respond_text(&mut w.server, rt, conn, 200, "no")
+        let ended = gabbro::end_response(&mut w.server, rt, conn)
+        note(w, "stream", began && c1 && c0 && c2 && c3 && !twice && ended)
+    } else if is_path(&p, "/sized") {
+        let r = gabbro::response(200)
+        let began = gabbro::begin_response(&mut w.server, rt, conn, &r, 10)
+        let c1 = gabbro::write_chunk(&mut w.server, rt, conn, &b("01234"))
+        let over = gabbro::write_chunk(&mut w.server, rt, conn, &b("567890"))
+        let c2 = gabbro::write_chunk(&mut w.server, rt, conn, &b("56789"))
+        let ended = gabbro::end_response(&mut w.server, rt, conn)
+        note(w, "sized", began && c1 && !over && c2 && ended)
+    } else if is_path(&p, "/short") {
+        let r = gabbro::response(200)
+        let began = gabbro::begin_response(&mut w.server, rt, conn, &r, 10)
+        let c1 = gabbro::write_chunk(&mut w.server, rt, conn, &b("abc"))
+        let ended = gabbro::end_response(&mut w.server, rt, conn)
+        note(w, "short", began && c1 && !ended)
+    } else if is_path(&p, "/big") {
+        let r = gabbro::response(200)
+        let began = gabbro::begin_response(&mut w.server, rt, conn, &r, -1)
+        w.big_conn = conn
+        w.big_left = 3000000
+        w.big_sent = 0
+        pour(w, rt)
+    } else if is_path(&p, "/huge") {
+        var body: bytes = seq_new()
+        for i in 0..8000000 {
+            push(body, 'h')
+        }
+        let ok = gabbro::respond_bytes(&mut w.server, rt, conn, 200, "application/octet-stream", &body)
+    } else if is_path(&p, "/redirect") {
+        let ok = gabbro::respond_redirect(&mut w.server, rt, conn, 302, "/elsewhere?x=1")
+        let bad = gabbro::respond_redirect(&mut w.server, rt, conn, 302, "/a\r\nX: y")
+        note(w, "redirect", ok && !bad)
+    } else if is_path(&p, "/nocontent") {
+        let ok = gabbro::respond(&mut w.server, rt, conn, &gabbro::response(204), &b("dropped"))
+    } else if is_path(&p, "/notmodified") {
+        let ok = gabbro::respond(&mut w.server, rt, conn, &gabbro::response(304), &b("dropped"))
+    } else if is_path(&p, "/drain") {
+        let ok = gabbro::respond_text(&mut w.server, rt, conn, 200, "draining\n")
+        gabbro::drain(&mut w.server, rt, 300)
+    } else if is_path(&p, "/info") {
+        var out: bytes = seq_new()
+        gabbro::method(&w.server, conn, &mut out)
+        push(out, '|')
+        gabbro::target(&w.server, conn, &mut out)
+        push(out, '|')
+        gabbro::query(&w.server, conn, &mut out)
+        push(out, '|')
+        let h = gabbro::host(&w.server, conn, &mut out)
+        push(out, '|')
+        let x = gabbro::header(&w.server, conn, "x-test", &mut out)
+        push(out, '|')
+        let q = gabbro::query_param(&w.server, conn, "name", &mut out)
+        push(out, '|')
+        std::append_i64_decimal(&mut out, gabbro::body_len(&w.server, conn) as i64)
+        push(out, '|')
+        std::append_i64_decimal(&mut out, gabbro::request_number(&w.server, conn) as i64)
+        flag(&mut out, "|get", gabbro::method_is(&w.server, conn, "GET"))
+        let ok = gabbro::respond_bytes(&mut w.server, rt, conn, 200, "text/plain", &out)
+    } else if std::bytes_starts_with_str(&p, "/www/") {
+        var rel: bytes = seq_new()
+        let ok = gabbro::percent_decode(p[5:len(p)], &mut rel)
+        let status = gabbro::serve_file(&mut w.server, rt, conn, &b("tests/www"), &rel)
+        std::append_i64_decimal(&mut w.flags, status as i64)
+        push(w.flags, ' ')
+    } else if is_path(&p, "/source") {
+        let status = gabbro::serve_file(&mut w.server, rt, conn, &b("src"), &b("gabbro.cave"))
+    } else if std::bytes_starts_with_str(&p, "/routed/") {
+        var params = gabbro::params_new()
+        var found = false
+        match gabbro::route(&w.server, conn, &router, &mut params) {
+            Found(id) => { found = true }
+            _ => { }
+        }
+        if found {
+            var name = b("name=")
+            let got = gabbro::param(&params, "name", &mut name)
+            let ok = gabbro::respond_bytes(&mut w.server, rt, conn, 200, "text/plain", &name)
+        } else {
+            let ok = gabbro::respond_no_route(&mut w.server, rt, conn, &router)
+        }
+    } else {
+        let ok = gabbro::respond_no_route(&mut w.server, rt, conn, &router)
+    }
+    var line: bytes = seq_new()
+    if gabbro::access_log(&w.server, conn, "127.0.0.1", "14/Dec/2026:10:00:00 +0000", &mut line) {
+        std::append_bytes(&mut w.log, &line)
+        push(w.log, '\n')
+    }
+}
+
+fn is_path(p: &bytes, want: &str) -> bool {
+    return std::bytes_eq_str(p, want)
+}
+
+// Parse the responses in what a client received. Returns how many are
+// complete, and leaves response number `want` (0 is the first) in `out`.
+fn responses(data: &bytes, want: i32, head: bool, out: &mut Message) -> i32 {
+    var limits = gabbro::default_limits()
+    limits.max_body = 67108864
+    var m = gabbro::response_parser(limits, head)
+    var pos = 0
+    var count = 0
+    while pos < len(data) {
+        pos = pos + gabbro::feed(&mut m, data[pos:len(data)])
+        match gabbro::phase(&m) {
+            Complete => {
+                if count == want {
+                    let used = gabbro::feed(out, data[0:0])
+                    copy_message(&m, out)
+                }
+                count = count + 1
+                gabbro::reset(&mut m)
+            }
+            _ => { return count }
+        }
+    }
+    return count
+}
+
+// `out` becomes a parser holding a re-encoding of `m`: enough for the tests
+// to read status, headers and body from.
+fn copy_message(m: &Message, out: &mut Message) {
+    var wire = b("HTTP/1.1 ")
+    std::append_i64_decimal(&mut wire, gabbro::msg_status(m) as i64)
+    std::append_str(&mut wire, " X\r\n")
+    for i in 0..gabbro::msg_header_count(m) {
+        var name: bytes = seq_new()
+        let n = gabbro::msg_header_name(m, i, &mut name)
+        if !std::bytes_eq_ignore_ascii_case(&name, &b("content-length")) && !std::bytes_eq_ignore_ascii_case(&name, &b("transfer-encoding")) {
+            std::append_bytes(&mut wire, &name)
+            std::append_str(&mut wire, ": ")
+            let v = gabbro::msg_header_value(m, i, &mut wire)
+            std::append_str(&mut wire, "\r\n")
+        }
+    }
+    std::append_str(&mut wire, "X-Body-Length: ")
+    std::append_i64_decimal(&mut wire, len(m.body) as i64)
+    std::append_str(&mut wire, "\r\n\r\n")
+    gabbro::reset(out)
+    gabbro::set_head_request(out, true)
+    let used = gabbro::feed(out, &wire)
+    std::append_bytes(&mut out.body, &m.body)
+}
+
+fn count(w: &World, client: i32) -> i32 {
+    var scratch = gabbro::response_parser(gabbro::default_limits(), false)
+    let c = &w.clients[client]
+    return responses(&c.data, -1, false, &mut scratch)
+}
+
+// Response number `n` that client `client` received.
+fn answer(w: &World, client: i32, n: i32) -> Message {
+    var out = gabbro::response_parser(gabbro::default_limits(), false)
+    let c = &w.clients[client]
+    let total = responses(&c.data, n, false, &mut out)
+    return out
+}
+
+fn watchdog_token() -> i64 { return 777 }
+
+// Run the event loop until a goal is reached, or for `ms` milliseconds.
+// Returns whether the goal was reached.
+//   goal 1: client `a` has received `n` complete responses;
+//   goal 2: client `a`'s stream has closed;
+//   goal 3: `n` requests are parked;
+//   goal 4: `n` connections have closed on the server;
+//   goal 5: the server has stopped;
+//   goal 6: client `a` has received `n` bytes;
+//   goal 0: none: run for `ms`.
+fn run(w: &mut World, rt: &mut Runtime, goal: i32, a: i32, n: i32, ms: i64) -> bool {
+    let dog = basalt::sleep(rt, ms, watchdog_token())
+    var reached = false
+    while !reached {
+        if goal == 1 {
+            reached = count(w, a) >= n
+        } else if goal == 2 {
+            reached = w.clients[a].closed
+        } else if goal == 3 {
+            reached = len(w.parked) >= n
+        } else if goal == 4 {
+            reached = len(w.closed) >= n
+        } else if goal == 5 {
+            reached = w.stopped
+        } else if goal == 6 {
+            let c = &w.clients[a]
+            reached = len(c.data) >= n
+        }
+        if reached {
+            break
+        }
+        match gabbro::next(&mut w.server, rt) {
+            Request(conn) => { serve(w, rt, conn) }
+            Drained(conn) => {
+                w.drains = w.drains + 1
+                if conn == w.big_conn {
+                    pour(w, rt)
+                }
+            }
+            Closed(conn) => { push(w.closed, conn) }
+            Stopped => { w.stopped = true }
+            Done => { break }
+            Other(ev) => {
+                match ev {
+                    Data(stream, token) => {
+                        let c = &mut w.clients[token - 1]
+                        let got = basalt::stream_take(rt, stream, &mut c.data)
+                    }
+                    Eof(stream, token) => {
+                        w.clients[token - 1].eof = true
+                        let x = basalt::stream_close(rt, stream)
+                    }
+                    Closed(stream, token, reason) => {
+                        w.clients[token - 1].closed = true
+                    }
+                    Timer(timer, token) => {
+                        if timer == dog {
+                            return false
+                        }
+                    }
+                    _ => { }
+                }
+            }
+        }
+    }
+    let x = basalt::timer_cancel(rt, dog)
+    return reached
+}
+
+fn heard(w: &World, client: i32) -> bytes {
+    let c = &w.clients[client]
+    return std::clone_bytes(&c.data)
+}
+
+fn status_of(w: &World, client: i32, n: i32) -> i32 {
+    let m = answer(w, client, n)
+    return gabbro::msg_status(&m)
+}
+
+fn text_of(w: &World, client: i32, n: i32) -> bytes {
+    let m = answer(w, client, n)
+    return std::clone_bytes(&m.body)
+}
+
+fn test_server_answers_a_request() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let c = dial(&mut w, &mut rt)
+    say(&w, &mut rt, c, "GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, c, 1, 5000)
+    let ok = got && is(&heard(&w, c), "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\n\r\nok\n")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_keeps_the_connection_alive() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let c = dial(&mut w, &mut rt)
+    say(&w, &mut rt, c, "GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+    let first = run(&mut w, &mut rt, 1, c, 1, 5000)
+    say(&w, &mut rt, c, "POST /echo HTTP/1.1\r\nHost: test\r\nContent-Length: 5\r\n\r\nagain")
+    let second = run(&mut w, &mut rt, 1, c, 2, 5000)
+    say(&w, &mut rt, c, "GET /info HTTP/1.1\r\nHost: test\r\n\r\n")
+    let third = run(&mut w, &mut rt, 1, c, 3, 5000)
+    let s = gabbro::server_stats(&w.server)
+    let ok = first && second && third && is(&text_of(&w, c, 1), "again") && has(&text_of(&w, c, 2), "|0|3|get=1") && s.accepted == 1 && s.requests == 3 && s.open == 1 && gabbro::connection_count(&w.server) == 1
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_answers_pipelined_requests_in_order() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let c = dial(&mut w, &mut rt)
+    say(&w, &mut rt, c, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\n\r\noneGET / HTTP/1.1\r\nHost: t\r\n\r\nPOST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nthree\r\n0\r\n\r\nGET /info?name=four HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, c, 4, 5000)
+    let ok = got && is(&text_of(&w, c, 0), "one") && is(&text_of(&w, c, 1), "ok\n") && is(&text_of(&w, c, 2), "three") && has(&text_of(&w, c, 3), "|four|0|4|")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_answers_many_pipelined_requests() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let c = dial(&mut w, &mut rt)
+    var batch: bytes = seq_new()
+    for i in 0..500 {
+        std::append_str(&mut batch, "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    }
+    let sent = basalt::stream_write(&mut rt, w.clients[c].stream, &batch)
+    let got = run(&mut w, &mut rt, 1, c, 500, 20000)
+    let ok = got && w.requests == 500 && status_of(&w, c, 499) == 200
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_long_pipeline_does_not_starve_other_clients() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let greedy = dial(&mut w, &mut rt)
+    let other = dial(&mut w, &mut rt)
+    var batch: bytes = seq_new()
+    for i in 0..2000 {
+        std::append_str(&mut batch, "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    }
+    let sent = basalt::stream_write(&mut rt, w.clients[greedy].stream, &batch)
+    say(&w, &mut rt, other, "GET /mark HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, greedy, 2000, 20000) && run(&mut w, &mut rt, 1, other, 1, 5000)
+    // The other client's one request was served long before the 2000 were.
+    let ok = got && is(&w.flags, "early=1 ")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_reads_a_request_sent_in_pieces() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let c = dial(&mut w, &mut rt)
+    let text = b("POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n")
+    var pos = 0
+    while pos < len(text) {
+        let end = min(pos + 3, len(text))
+        let sent = basalt::stream_write(&mut rt, w.clients[c].stream, text[pos:end])
+        // Let the loop see each piece on its own.
+        let idle = run(&mut w, &mut rt, 0, 0, 0, 2)
+        pos = end
+    }
+    let got = run(&mut w, &mut rt, 1, c, 1, 5000)
+    let ok = got && is(&text_of(&w, c, 0), "abcdefg") && w.requests == 1
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_request_accessors() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let c = dial(&mut w, &mut rt)
+    say(&w, &mut rt, c, "PUT /info?name=J%C3%BCrgen+M&x=1 HTTP/1.1\r\nHost: example.test:81\r\nX-Test: a\r\nx-test: b\r\nContent-Length: 4\r\n\r\nbody")
+    let got = run(&mut w, &mut rt, 1, c, 1, 5000)
+    let ok = got && is(&text_of(&w, c, 0), "PUT|/info?name=J%C3%BCrgen+M&x=1|name=J%C3%BCrgen+M&x=1|example.test:81|a, b|Jürgen M|4|1|get=0 ")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_sends_100_continue() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let c = dial(&mut w, &mut rt)
+    say(&w, &mut rt, c, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
+    let interim = run(&mut w, &mut rt, 1, c, 1, 5000)
+    let first = is(&heard(&w, c), "HTTP/1.1 100 Continue\r\n\r\n") && w.requests == 0
+    say(&w, &mut rt, c, "data")
+    let got = run(&mut w, &mut rt, 1, c, 2, 5000)
+    let ok = interim && first && got && status_of(&w, c, 1) == 200 && is(&text_of(&w, c, 1), "data")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_skips_100_continue_when_the_body_is_there() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let c = dial(&mut w, &mut rt)
+    say(&w, &mut rt, c, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\ndata")
+    let got = run(&mut w, &mut rt, 1, c, 1, 5000)
+    let ok = got && status_of(&w, c, 0) == 200 && is(&text_of(&w, c, 0), "data")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+// Send `text`, and expect one response with `status`, `Connection: close`,
+// and the connection closed, without the application seeing a request.
+fn refused(text: &str, status: i32, config: Config) -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, config)
+    let c = dial(&mut w, &mut rt)
+    say(&w, &mut rt, c, text)
+    let closed = run(&mut w, &mut rt, 2, c, 0, 5000)
+    let m = answer(&w, c, 0)
+    let s = gabbro::server_stats(&w.server)
+    let gone = run(&mut w, &mut rt, 4, 0, 1, 5000)
+    let ok = closed && gone && gabbro::msg_status(&m) == status && is(&field(&m, "connection"), "close") && w.requests == 0 && s.rejected == 1 && gabbro::connection_count(&w.server) == 0
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_answers_400_and_closes() -> bool {
+    return refused("GET / HTTP/1.1\r\nHost: a\r\nBad Header\r\n\r\n", 400, quick())
+}
+
+fn test_server_refuses_smuggling_attempt() -> bool {
+    return refused("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /park HTTP/1.1\r\nHost: a\r\n\r\n", 400, quick())
+}
+
+fn test_server_answers_413_for_a_large_declared_body() -> bool {
+    var c = quick()
+    c.limits.max_body = 10
+    return refused("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\n\r\n", 413, c)
+}
+
+fn test_server_answers_413_for_a_large_chunked_body() -> bool {
+    var c = quick()
+    c.limits.max_body = 10
+    return refused("POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n12345678\r\n8\r\n", 413, c)
+}
+
+fn test_server_answers_431_for_a_large_head() -> bool {
+    var c = quick()
+    c.limits.max_line = 32
+    return refused("GET / HTTP/1.1\r\nHost: a\r\nX-Long: 0123456789012345678901234567890123456789\r\n\r\n", 431, c)
+}
+
+fn test_server_answers_414_for_a_long_target() -> bool {
+    var c = quick()
+    c.limits.max_line = 32
+    return refused("GET /0123456789012345678901234567890123456789 HTTP/1.1\r\nHost: a\r\n\r\n", 414, c)
+}
+
+fn test_server_answers_505() -> bool {
+    return refused("GET / HTTP/3.0\r\nHost: a\r\n\r\n", 505, quick())
+}
+
+fn test_server_answers_501_for_an_unknown_coding() -> bool {
+    return refused("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 501, quick())
+}
+
+fn test_server_answers_417() -> bool {
+    return refused("POST / HTTP/1.1\r\nHost: a\r\nExpect: something\r\nContent-Length: 0\r\n\r\n", 417, quick())
+}
+
+fn test_server_header_timeout_answers_408() -> bool {
+    // Slowloris: a head that never finishes.
+    var c = quick()
+    c.header_timeout_ms = 60
+    var rt = runtime()
+    var w = world(&mut rt, c)
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET / HTTP/1.1\r\nHost: t\r\nX-Slow: ")
+    let began = basalt::now()
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let took = basalt::now() - began
+    let s = gabbro::server_stats(&w.server)
+    let ok = closed && status_of(&w, a, 0) == 408 && took >= 55 && took < 2000 && s.timed_out == 1 && w.requests == 0
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_header_timeout_is_not_reset_by_trickled_bytes() -> bool {
+    var c = quick()
+    c.header_timeout_ms = 120
+    var rt = runtime()
+    var w = world(&mut rt, c)
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET / HTTP/1.1\r\n")
+    let began = basalt::now()
+    var closed = false
+    var sent = 0
+    while !closed && sent < 100 {
+        // One header byte every 20 ms keeps the stream busy for ever.
+        say(&w, &mut rt, a, "X")
+        sent = sent + 1
+        closed = run(&mut w, &mut rt, 2, a, 0, 20)
+    }
+    let took = basalt::now() - began
+    let ok = closed && status_of(&w, a, 0) == 408 && took >= 110 && took < 1500
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_closes_a_silent_new_connection_without_a_response() -> bool {
+    var c = quick()
+    c.header_timeout_ms = 60
+    var rt = runtime()
+    var w = world(&mut rt, c)
+    let a = dial(&mut w, &mut rt)
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let ok = closed && is(&heard(&w, a), "")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_request_timeout_answers_408() -> bool {
+    var c = quick()
+    c.request_timeout_ms = 80
+    var rt = runtime()
+    var w = world(&mut rt, c)
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\npartial")
+    let began = basalt::now()
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let took = basalt::now() - began
+    let ok = closed && status_of(&w, a, 0) == 408 && took >= 70 && took < 2000 && w.requests == 0
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_idle_timeout_closes_quietly() -> bool {
+    var c = quick()
+    c.idle_timeout_ms = 80
+    var rt = runtime()
+    var w = world(&mut rt, c)
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, a, 1, 5000)
+    let began = basalt::now()
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let took = basalt::now() - began
+    // One response, and no 408 after it.
+    let ok = got && closed && count(&w, a) == 1 && took >= 70 && took < 2000
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_idle_timer_follows_the_last_request() -> bool {
+    var c = quick()
+    c.idle_timeout_ms = 150
+    c.header_timeout_ms = 150
+    var rt = runtime()
+    var w = world(&mut rt, c)
+    let a = dial(&mut w, &mut rt)
+    var ok = true
+    for i in 0..5 {
+        // 5 requests 60 ms apart: more than the timeout in all.
+        say(&w, &mut rt, a, "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+        ok = ok && run(&mut w, &mut rt, 1, a, i + 1, 5000)
+        let idle = run(&mut w, &mut rt, 0, 0, 0, 60)
+    }
+    ok = ok && !w.clients[a].closed
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    basalt::shutdown(&mut rt)
+    return ok && closed
+}
+
+fn test_server_connection_close_is_honoured() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let m = answer(&w, a, 0)
+    // The request after "Connection: close" is not served.
+    let ok = closed && count(&w, a) == 1 && is(&field(&m, "connection"), "close") && w.requests == 1
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_response_can_close_the_connection() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /close HTTP/1.1\r\nHost: t\r\n\r\n")
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let m = answer(&w, a, 0)
+    let ok = closed && is(&field(&m, "connection"), "close") && is(&text_of(&w, a, 0), "bye\n")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_http_1_0_closes_after_the_response() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET / HTTP/1.0\r\n\r\n")
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let ok = closed && is(&heard(&w, a), "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_http_1_0_keep_alive() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    let first = run(&mut w, &mut rt, 1, a, 1, 5000)
+    say(&w, &mut rt, a, "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    let second = run(&mut w, &mut rt, 1, a, 2, 5000)
+    let m = answer(&w, a, 1)
+    let ok = first && second && is(&field(&m, "connection"), "keep-alive") && !w.clients[a].closed
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_max_requests_per_connection() -> bool {
+    var c = quick()
+    c.max_requests = 2
+    var rt = runtime()
+    var w = world(&mut rt, c)
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET / HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let first = answer(&w, a, 0)
+    let second = answer(&w, a, 1)
+    let ok = closed && count(&w, a) == 2 && is(&field(&first, "connection"), "<none>") && is(&field(&second, "connection"), "close") && w.requests == 2
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_head_gets_no_body() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "HEAD / HTTP/1.1\r\nHost: t\r\n\r\nHEAD /stream HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 6, a, 208, 5000)
+    let ok = got && is(&heard(&w, a), "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\n\r\nok\n")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_204_and_304_have_no_body() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /nocontent HTTP/1.1\r\nHost: t\r\n\r\nGET /notmodified HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, a, 2, 5000)
+    let ok = got && is(&heard(&w, a), "HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 304 Not Modified\r\n\r\n")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_redirect() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /redirect HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, a, 1, 5000)
+    let ok = got && is(&heard(&w, a), "HTTP/1.1 302 Found\r\nLocation: /elsewhere?x=1\r\nContent-Length: 0\r\n\r\n") && is(&w.flags, "redirect=1 ")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_router_404_and_405() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /routed/x%20y HTTP/1.1\r\nHost: t\r\n\r\nDELETE /routed/x HTTP/1.1\r\nHost: t\r\n\r\nGET /missing HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, a, 3, 5000)
+    let second = answer(&w, a, 1)
+    let ok = got && is(&text_of(&w, a, 0), "name=x y") && gabbro::msg_status(&second) == 405 && is(&field(&second, "allow"), "GET, PUT, HEAD") && is(&text_of(&w, a, 1), "405 Method Not Allowed\n") && status_of(&w, a, 2) == 404 && is(&text_of(&w, a, 2), "404 Not Found\n")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_date_header() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let bad = gabbro::set_date(&mut w.server, &b("x\r\ny"))
+    let set = gabbro::set_date(&mut w.server, &b("Mon, 14 Dec 2026 10:00:00 GMT"))
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, a, 1, 5000)
+    let first = answer(&w, a, 0)
+    let cleared = gabbro::set_date(&mut w.server, &b(""))
+    say(&w, &mut rt, a, "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let again = run(&mut w, &mut rt, 1, a, 2, 5000)
+    let second = answer(&w, a, 1)
+    let ok = !bad && set && got && cleared && again && is(&field(&first, "date"), "Mon, 14 Dec 2026 10:00:00 GMT") && is(&field(&second, "date"), "<none>")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_access_log() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "POST /echo?q=\"x\" HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nhelloGET /nocontent HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /stream HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, a, 3, 5000)
+    var none: bytes = seq_new()
+    let dead = gabbro::access_log(&w.server, 12345, "-", "-", &mut none)
+    let ok = got && !dead && is(&w.log, "127.0.0.1 - - [14/Dec/2026:10:00:00 +0000] \"POST /echo?q=\\\"x\\\" HTTP/1.1\" 200 5\n127.0.0.1 - - [14/Dec/2026:10:00:00 +0000] \"GET /nocontent HTTP/1.0\" 204 -\n127.0.0.1 - - [14/Dec/2026:10:00:00 +0000] \"GET /stream HTTP/1.1\" 200 13\n")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_answers_later_and_serves_others_meanwhile() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let slow = dial(&mut w, &mut rt)
+    let fast = dial(&mut w, &mut rt)
+    say(&w, &mut rt, slow, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n")
+    let parked = run(&mut w, &mut rt, 3, 0, 1, 5000)
+    say(&w, &mut rt, fast, "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let served = run(&mut w, &mut rt, 1, fast, 1, 5000)
+    let nothing_yet = count(&w, slow) == 0
+    let conn = w.parked[0]
+    let pending = gabbro::is_pending(&w.server, conn)
+    let answered = gabbro::respond_text(&mut w.server, &mut rt, conn, 200, "at last\n")
+    let twice = gabbro::respond_text(&mut w.server, &mut rt, conn, 200, "again\n")
+    let got = run(&mut w, &mut rt, 1, slow, 1, 5000)
+    let ok = parked && served && nothing_yet && pending && answered && !twice && got && is(&text_of(&w, slow, 0), "at last\n") && !gabbro::is_pending(&w.server, conn)
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_reports_a_client_that_left_early() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n")
+    let parked = run(&mut w, &mut rt, 3, 0, 1, 5000)
+    let conn = w.parked[0]
+    let x = basalt::stream_abort(&mut rt, w.clients[a].stream)
+    // The reset is noticed when the server next touches the socket: here,
+    // when it tries to answer.
+    let wrote = gabbro::respond_text(&mut w.server, &mut rt, conn, 200, "too late\n")
+    let gone = run(&mut w, &mut rt, 4, 0, 1, 5000)
+    let late = gabbro::respond_text(&mut w.server, &mut rt, conn, 200, "nobody\n")
+    var out: bytes = seq_new()
+    gabbro::method(&w.server, conn, &mut out)
+    gabbro::path(&w.server, conn, &mut out)
+    gabbro::body(&w.server, conn, &mut out)
+    let ok = parked && gone && w.closed[0] == conn && !late && len(out) == 0 && !gabbro::is_pending(&w.server, conn) && gabbro::connection_count(&w.server) == 0 && gabbro::request_number(&w.server, conn) == 0 && gabbro::pending(&w.server, &rt, conn) == 0 && !gabbro::abort(&mut w.server, &mut rt, conn)
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_half_closed_client_still_gets_its_answers() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET / HTTP/1.1\r\nHost: t\r\n\r\nPOST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\n\r\nend")
+    let x = basalt::stream_shutdown_write(&mut rt, w.clients[a].stream)
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let ok = closed && count(&w, a) == 2 && is(&text_of(&w, a, 1), "end")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_half_close_while_a_request_is_parked() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n")
+    let x = basalt::stream_shutdown_write(&mut rt, w.clients[a].stream)
+    let parked = run(&mut w, &mut rt, 3, 0, 1, 5000)
+    let idle = run(&mut w, &mut rt, 0, 0, 0, 30)
+    let answered = gabbro::respond_text(&mut w.server, &mut rt, w.parked[0], 200, "still here\n")
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let ok = parked && answered && closed && is(&text_of(&w, a, 0), "still here\n")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_client_closing_mid_request_is_dropped_quietly() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 50\r\n\r\nhalf")
+    let x = basalt::stream_shutdown_write(&mut rt, w.clients[a].stream)
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let gone = run(&mut w, &mut rt, 4, 0, 1, 5000)
+    let ok = closed && gone && is(&heard(&w, a), "") && w.requests == 0
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_streams_a_chunked_response() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /stream HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, a, 2, 5000)
+    let ok = got && std::bytes_starts_with_str(&heard(&w, a), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\none,\r\n4\r\ntwo,\r\n5\r\nthree\r\n0\r\n\r\nHTTP/1.1 200 OK\r\n") && is(&text_of(&w, a, 0), "one,two,three") && is(&w.flags, "stream=1 ")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_streams_to_http_1_0_until_close() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let ok = closed && is(&heard(&w, a), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\none,two,three")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_streams_a_sized_response() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /sized HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, a, 2, 5000)
+    let ok = got && std::bytes_starts_with_str(&heard(&w, a), "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789HTTP/1.1 200 OK\r\n") && is(&w.flags, "sized=1 ")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_short_sized_response_closes_the_connection() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /short HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    // The client can tell: fewer bytes than Content-Length, then the end.
+    let ok = closed && is(&heard(&w, a), "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc") && is(&w.flags, "short=1 ") && w.requests == 1
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_streams_a_large_body_with_backpressure() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    // The client does not read at first, so the server's queue fills.
+    let p = basalt::stream_pause(&mut rt, w.clients[a].stream)
+    say(&w, &mut rt, a, "GET /big HTTP/1.1\r\nHost: t\r\n\r\n")
+    let idle = run(&mut w, &mut rt, 0, 0, 0, 100)
+    let held = w.big_left > 0 && w.big_sent < 3000000 && gabbro::pending(&w.server, &rt, w.big_conn) >= 262144 && gabbro::pending(&w.server, &rt, w.big_conn) < 400000
+    let r = basalt::stream_resume(&mut rt, w.clients[a].stream)
+    let got = run(&mut w, &mut rt, 1, a, 1, 20000)
+    let m = answer(&w, a, 0)
+    var same = len(m.body) == 3000000
+    if same {
+        for i in 0..3000000 {
+            if m.body[i] != big_byte(i) {
+                same = false
+                break
+            }
+        }
+    }
+    let ok = held && got && same && w.drains >= 1
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_write_timeout_drops_a_client_that_stops_reading() -> bool {
+    var c = quick()
+    c.write_timeout_ms = 100
+    c.header_timeout_ms = 100
+    var rt = runtime()
+    var w = world(&mut rt, c)
+    let a = dial(&mut w, &mut rt)
+    let p = basalt::stream_pause(&mut rt, w.clients[a].stream)
+    say(&w, &mut rt, a, "GET /big HTTP/1.1\r\nHost: t\r\n\r\n")
+    let began = basalt::now()
+    let gone = run(&mut w, &mut rt, 4, 0, 1, 5000)
+    let took = basalt::now() - began
+    let s = gabbro::server_stats(&w.server)
+    let ok = gone && took >= 90 && took < 2000 && s.timed_out == 1 && gabbro::connection_count(&w.server) == 0
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_closing_connection_does_not_wait_for_ever_for_a_stalled_reader() -> bool {
+    var c = quick()
+    c.write_timeout_ms = 100
+    var rt = runtime()
+    var w = world(&mut rt, c)
+    let a = dial(&mut w, &mut rt)
+    let p = basalt::stream_pause(&mut rt, w.clients[a].stream)
+    // An 8 MB answer to an HTTP/1.0 client: complete at once for the
+    // application, then a graceful close that the peer never lets finish.
+    say(&w, &mut rt, a, "GET /huge HTTP/1.0\r\n\r\n")
+    let gone = run(&mut w, &mut rt, 4, 0, 1, 10000)
+    let ok = gone && gabbro::connection_count(&w.server) == 0
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_abort() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n")
+    let parked = run(&mut w, &mut rt, 3, 0, 1, 5000)
+    let conn = w.parked[0]
+    let aborted = gabbro::abort(&mut w.server, &mut rt, conn)
+    let closed = run(&mut w, &mut rt, 2, a, 0, 5000)
+    let gone = run(&mut w, &mut rt, 4, 0, 1, 5000)
+    let ok = parked && aborted && closed && gone && w.closed[0] == conn && is(&heard(&w, a), "")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_connection_ids_are_not_reused_but_slots_are() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n")
+    let p1 = run(&mut w, &mut rt, 3, 0, 1, 5000)
+    let first = w.parked[0]
+    let x = gabbro::abort(&mut w.server, &mut rt, first)
+    let gone = run(&mut w, &mut rt, 4, 0, 1, 5000)
+    let c = dial(&mut w, &mut rt)
+    say(&w, &mut rt, c, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n")
+    let p2 = run(&mut w, &mut rt, 3, 0, 2, 5000)
+    let second = w.parked[1]
+    // A stale id must not reach the connection that took its slot.
+    let stale = gabbro::respond_text(&mut w.server, &mut rt, first, 200, "wrong\n")
+    let ok = p1 && gone && p2 && first != second && gabbro::slot(first) == gabbro::slot(second) && gabbro::slot(first) == 0 && !stale && gabbro::is_pending(&w.server, second) && !gabbro::is_pending(&w.server, 0) && !gabbro::is_pending(&w.server, -5)
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_serves_200_clients_at_once() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    for i in 0..200 {
+        let c = dial(&mut w, &mut rt)
+        say(&w, &mut rt, c, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n")
+    }
+    let parked = run(&mut w, &mut rt, 3, 0, 200, 10000)
+    let open = gabbro::connection_count(&w.server) == 200
+    for i in 0..200 {
+        let ok = gabbro::respond_text(&mut w.server, &mut rt, w.parked[i], 200, "ok\n")
+    }
+    var all = parked && open
+    for i in 0..200 {
+        all = all && run(&mut w, &mut rt, 1, i, 1, 10000)
+    }
+    basalt::shutdown(&mut rt)
+    return all
+}
+
+fn test_server_passes_other_events_through() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let mine = basalt::sleep(&mut rt, 10, 4194304 + 5)
+    basalt::defer(&mut rt, 42)
+    var saw_timer = false
+    var saw_wake = false
+    var turns = 0
+    while turns < 10 && !(saw_timer && saw_wake) {
+        turns = turns + 1
+        match gabbro::next(&mut w.server, &mut rt) {
+            Other(ev) => {
+                match ev {
+                    Timer(timer, token) => { saw_timer = timer == mine && token == 4194309 }
+                    Wake(token) => { saw_wake = token == 42 }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+    }
+    basalt::shutdown(&mut rt)
+    return saw_timer && saw_wake
+}
+
+fn test_server_program_timer_with_a_connection_id_as_token() -> bool {
+    // How a program answers later: its own timer carries the connection id.
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n")
+    let parked = run(&mut w, &mut rt, 3, 0, 1, 5000)
+    let conn = w.parked[0]
+    let mine = basalt::sleep(&mut rt, 20, conn)
+    var fired = false
+    var turns = 0
+    while !fired && turns < 50 {
+        turns = turns + 1
+        match gabbro::next(&mut w.server, &mut rt) {
+            Other(ev) => {
+                match ev {
+                    Timer(timer, token) => {
+                        fired = timer == mine
+                        let ok = gabbro::respond_text(&mut w.server, &mut rt, token, 200, "timer\n")
+                    }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+    }
+    let got = run(&mut w, &mut rt, 1, a, 1, 5000)
+    let ok = parked && fired && got && is(&text_of(&w, a, 0), "timer\n")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_drain_finishes_requests_and_stops() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let idle = dial(&mut w, &mut rt)
+    let busy = dial(&mut w, &mut rt)
+    let asker = dial(&mut w, &mut rt)
+    say(&w, &mut rt, idle, "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let warm = run(&mut w, &mut rt, 1, idle, 1, 5000)
+    say(&w, &mut rt, busy, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n")
+    let parked = run(&mut w, &mut rt, 3, 0, 1, 5000)
+    say(&w, &mut rt, asker, "GET /drain HTTP/1.1\r\nHost: t\r\n\r\n")
+    // The idle connection and the asker's close; the busy one stays.
+    let two = run(&mut w, &mut rt, 4, 0, 2, 5000)
+    let draining = gabbro::is_draining(&w.server) && !w.stopped && gabbro::connection_count(&w.server) == 1
+    let asked = answer(&w, asker, 0)
+    let refused = basalt::connect_loopback(&mut rt, w.port, 99)
+    var no_listener = false
+    match refused {
+        Ok(s) => { }
+        Err(e) => { no_listener = true }
+    }
+    let answered = gabbro::respond_text(&mut w.server, &mut rt, w.parked[0], 200, "finished\n")
+    let stopped = run(&mut w, &mut rt, 5, 0, 0, 5000)
+    let last = answer(&w, busy, 0)
+    let ok = warm && parked && two && draining && no_listener && answered && stopped && gabbro::msg_status(&asked) == 200 && is(&field(&last, "connection"), "close") && is(&text_of(&w, busy, 0), "finished\n") && count(&w, idle) == 1
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_drain_closes_connections_that_sent_nothing() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let silent = dial(&mut w, &mut rt)
+    let asker = dial(&mut w, &mut rt)
+    say(&w, &mut rt, asker, "GET /drain HTTP/1.1\r\nHost: t\r\n\r\n")
+    let began = basalt::now()
+    let stopped = run(&mut w, &mut rt, 5, 0, 0, 5000)
+    let took = basalt::now() - began
+    // Well before the 300 ms grace: nobody was in the middle of anything.
+    let ok = stopped && took < 250 && len(w.closed) == 2
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_drain_drops_stragglers_at_the_deadline() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let busy = dial(&mut w, &mut rt)
+    let asker = dial(&mut w, &mut rt)
+    say(&w, &mut rt, busy, "GET /park HTTP/1.1\r\nHost: t\r\n\r\n")
+    let parked = run(&mut w, &mut rt, 3, 0, 1, 5000)
+    say(&w, &mut rt, asker, "GET /drain HTTP/1.1\r\nHost: t\r\n\r\n")
+    let began = basalt::now()
+    // Nobody answers the parked request: the 300 ms grace runs out.
+    let stopped = run(&mut w, &mut rt, 5, 0, 0, 5000)
+    let took = basalt::now() - began
+    let late = gabbro::respond_text(&mut w.server, &mut rt, w.parked[0], 200, "late\n")
+    let ok = parked && stopped && took >= 280 && took < 3000 && !late && gabbro::connection_count(&w.server) == 0
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_server_drain_with_no_connections_stops_at_once() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    gabbro::drain(&mut w.server, &mut rt, 10000)
+    gabbro::drain(&mut w.server, &mut rt, 10000)
+    var first = 0
+    match gabbro::next(&mut w.server, &mut rt) {
+        Stopped => { first = 1 }
+        _ => { }
+    }
+    // Nothing is left to wait for: no listener, no timer.
+    var second = 0
+    match gabbro::next(&mut w.server, &mut rt) {
+        Done => { second = 1 }
+        _ => { }
+    }
+    basalt::shutdown(&mut rt)
+    return first == 1 && second == 1
+}
+
+fn test_server_two_listeners() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    var other = 0
+    match gabbro::listen(&mut w.server, &mut rt, "127.0.0.1", 0) {
+        Ok(l) => { other = basalt::listener_port(&rt, l) }
+        Err(e) => { return false }
+    }
+    let a = dial(&mut w, &mut rt)
+    w.port = other
+    let c = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    say(&w, &mut rt, c, "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let ok = run(&mut w, &mut rt, 1, a, 1, 5000) && run(&mut w, &mut rt, 1, c, 1, 5000)
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_listen_reports_a_port_in_use() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    var failed = false
+    match gabbro::listen_loopback(&mut w.server, &mut rt, w.port) {
+        Ok(l) => { }
+        Err(e) => { failed = true }
+    }
+    basalt::shutdown(&mut rt)
+    return failed
+}
+
+// ---------------------------------------------------------------------------
+// Static files (the fixtures are in tests/www)
+// ---------------------------------------------------------------------------
+
+fn fetch(target: &str, extra: &str) -> World {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    var req = b("GET ")
+    std::append_str(&mut req, target)
+    std::append_str(&mut req, " HTTP/1.1\r\nHost: t\r\n")
+    std::append_str(&mut req, extra)
+    std::append_str(&mut req, "\r\n")
+    let sent = basalt::stream_write(&mut rt, w.clients[a].stream, &req)
+    let got = run(&mut w, &mut rt, 1, a, 1, 5000)
+    basalt::shutdown(&mut rt)
+    return w
+}
+
+fn test_file_is_served() -> bool {
+    let w = fetch("/www/hello.txt", "")
+    return is(&heard(&w, 0), "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nAccept-Ranges: bytes\r\nContent-Length: 11\r\n\r\nhello file\n") && is(&w.flags, "200 ")
+}
+
+fn test_file_index_html() -> bool {
+    let root = fetch("/www/", "")
+    let sub = fetch("/www/sub/", "")
+    let a = answer(&root, 0, 0)
+    return is(&text_of(&root, 0, 0), "<!doctype html><title>index</title>\n") && is(&field(&a, "content-type"), "text/html; charset=utf-8") && is(&text_of(&sub, 0, 0), "<p>sub index</p>\n")
+}
+
+fn test_file_in_a_subdirectory() -> bool {
+    let w = fetch("/www/sub/data.json", "")
+    let a = answer(&w, 0, 0)
+    return is(&text_of(&w, 0, 0), "{\"k\":1}\n") && is(&field(&a, "content-type"), "application/json")
+}
+
+fn test_file_missing_is_404() -> bool {
+    let w = fetch("/www/nope.txt", "")
+    let dir = fetch("/www/sub", "")
+    return status_of(&w, 0, 0) == 404 && is(&w.flags, "404 ") && status_of(&dir, 0, 0) == 404
+}
+
+fn test_file_dot_dot_is_403() -> bool {
+    let plain = fetch("/www/../secret.txt", "")
+    let encoded = fetch("/www/%2e%2e/secret.txt", "")
+    let slash = fetch("/www/sub%2F..%2F..%2Fsecret.txt", "")
+    let inside = fetch("/www/sub/../hello.txt", "")
+    return status_of(&plain, 0, 0) == 403 && status_of(&encoded, 0, 0) == 403 && status_of(&slash, 0, 0) == 403 && status_of(&inside, 0, 0) == 403 && !has(&heard(&plain, 0), "outside")
+}
+
+fn test_file_symlink_out_of_the_root_is_403() -> bool {
+    let w = fetch("/www/escape.txt", "")
+    return status_of(&w, 0, 0) == 403 && !has(&heard(&w, 0), "outside")
+}
+
+fn test_file_nul_in_path_is_400() -> bool {
+    let w = fetch("/www/hello.txt%00.png", "")
+    return status_of(&w, 0, 0) == 400
+}
+
+fn test_file_absolute_path_stays_inside_the_root() -> bool {
+    let w = fetch("/www//etc/passwd", "")
+    let dots = fetch("/www/./hello.txt", "")
+    return status_of(&w, 0, 0) == 404 && is(&text_of(&dots, 0, 0), "hello file\n")
+}
+
+fn test_file_range_first_bytes() -> bool {
+    let w = fetch("/www/range.bin", "Range: bytes=0-9\r\n")
+    let a = answer(&w, 0, 0)
+    return gabbro::msg_status(&a) == 206 && is(&field(&a, "content-range"), "bytes 0-9/36") && is(&text_of(&w, 0, 0), "0123456789")
+}
+
+fn test_file_range_middle_and_open_end() -> bool {
+    let mid = fetch("/www/range.bin", "Range: bytes=10-12\r\n")
+    let open = fetch("/www/range.bin", "Range: bytes=30-\r\n")
+    let past = fetch("/www/range.bin", "Range: bytes=34-999\r\n")
+    let a = answer(&past, 0, 0)
+    return is(&text_of(&mid, 0, 0), "abc") && is(&text_of(&open, 0, 0), "uvwxyz") && is(&text_of(&past, 0, 0), "yz") && is(&field(&a, "content-range"), "bytes 34-35/36")
+}
+
+fn test_file_range_suffix() -> bool {
+    let w = fetch("/www/range.bin", "Range: bytes=-4\r\n")
+    let all = fetch("/www/range.bin", "Range: bytes=-100\r\n")
+    let a = answer(&all, 0, 0)
+    return status_of(&w, 0, 0) == 206 && is(&text_of(&w, 0, 0), "wxyz") && gabbro::msg_status(&a) == 206 && is(&field(&a, "content-range"), "bytes 0-35/36")
+}
+
+fn test_file_range_unsatisfiable_is_416() -> bool {
+    let w = fetch("/www/range.bin", "Range: bytes=36-\r\n")
+    let zero = fetch("/www/range.bin", "Range: bytes=-0\r\n")
+    let a = answer(&w, 0, 0)
+    return gabbro::msg_status(&a) == 416 && is(&field(&a, "content-range"), "bytes */36") && status_of(&zero, 0, 0) == 416
+}
+
+fn test_file_range_ignored_when_malformed_or_multiple() -> bool {
+    let multi = fetch("/www/range.bin", "Range: bytes=0-1,4-5\r\n")
+    let unit = fetch("/www/range.bin", "Range: lines=0-1\r\n")
+    let backwards = fetch("/www/range.bin", "Range: bytes=9-2\r\n")
+    let junk = fetch("/www/range.bin", "Range: bytes=a-b\r\n")
+    let if_range = fetch("/www/range.bin", "Range: bytes=0-1\r\nIf-Range: \"etag\"\r\n")
+    return status_of(&multi, 0, 0) == 200 && status_of(&unit, 0, 0) == 200 && status_of(&backwards, 0, 0) == 200 && status_of(&junk, 0, 0) == 200 && status_of(&if_range, 0, 0) == 200 && is(&text_of(&multi, 0, 0), "0123456789abcdefghijklmnopqrstuvwxyz")
+}
+
+fn test_file_head_and_other_methods() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "HEAD /www/hello.txt HTTP/1.1\r\nHost: t\r\n\r\nPOST /www/hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n")
+    let got = run(&mut w, &mut rt, 6, a, 153, 5000)
+    let ok = got && std::bytes_starts_with_str(&heard(&w, a), "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nAccept-Ranges: bytes\r\nContent-Length: 11\r\n\r\nHTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\n") && is(&w.flags, "200 405 ")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_file_larger_than_one_chunk_arrives_intact() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    say(&w, &mut rt, a, "GET /source HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    let got = run(&mut w, &mut rt, 1, a, 2, 10000)
+    var same = false
+    match fs::read_all("src/gabbro.cave") {
+        Ok(want) => {
+            let m = answer(&w, a, 0)
+            same = len(want) > 100000 && std::bytes_eq(&m.body, &want)
+        }
+        Err(e) => { }
+    }
+    let ok = got && same && is(&text_of(&w, a, 1), "ok\n")
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_file_to_a_slow_reader_is_held_back() -> bool {
+    var rt = runtime()
+    var w = world(&mut rt, quick())
+    let a = dial(&mut w, &mut rt)
+    let p = basalt::stream_pause(&mut rt, w.clients[a].stream)
+    // Ten copies of a 130 kB file, pipelined: more than the socket buffers.
+    for i in 0..40 {
+        say(&w, &mut rt, a, "GET /source HTTP/1.1\r\nHost: t\r\n\r\n")
+    }
+    let idle = run(&mut w, &mut rt, 0, 0, 0, 150)
+    let held = w.requests < 40 && w.requests >= 1
+    let r = basalt::stream_resume(&mut rt, w.clients[a].stream)
+    let got = run(&mut w, &mut rt, 1, a, 40, 20000)
+    let ok = held && got && w.requests == 40
+    basalt::shutdown(&mut rt)
+    return ok
+}
+
+fn test_content_types() -> bool {
+    return is(&b(&gabbro::content_type(&b("a/b/page.HTML"))), "text/html; charset=utf-8") && is(&b(&gabbro::content_type(&b("x.css"))), "text/css; charset=utf-8") && is(&b(&gabbro::content_type(&b("x.min.js"))), "text/javascript; charset=utf-8") && is(&b(&gabbro::content_type(&b("x.png"))), "image/png") && is(&b(&gabbro::content_type(&b("x.jpeg"))), "image/jpeg") && is(&b(&gabbro::content_type(&b("x.svg"))), "image/svg+xml") && is(&b(&gabbro::content_type(&b("x.woff2"))), "font/woff2") && is(&b(&gabbro::content_type(&b("x.wasm"))), "application/wasm") && is(&b(&gabbro::content_type(&b("noextension"))), "application/octet-stream") && is(&b(&gabbro::content_type(&b(""))), "application/octet-stream") && is(&b(&gabbro::content_type(&b("html"))), "application/octet-stream")
+}

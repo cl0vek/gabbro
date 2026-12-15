@@ -1,0 +1,187 @@
+// A small HTTP server on Gabbro: a router with a few routes.
+//
+//     hello [PORT] [HEADER_TIMEOUT_MS] [MAX_CONNECTIONS]
+//
+// PORT defaults to 0 (the system picks one), the time allowed for a request
+// head to 10000 ms, and the connection cap to 0 (none).
+//
+// It prints "listening on 127.0.0.1:PORT" and serves:
+//
+//     GET  /               a plain-text greeting
+//     GET  /hello/:name    a greeting for NAME
+//     GET  /users/:id      a JSON object with the id and the query's "fields"
+//     POST /echo           the request body, back
+//     GET  /stats          the server's counters as JSON
+//     GET  /quit           stops the server gracefully
+//
+// One thread serves every connection. The loop below is the whole program:
+// `gabbro::next` returns when a complete request is ready, and the program
+// answers it.
+
+use basalt::Runtime
+use gabbro::Server
+use gabbro::Router
+use gabbro::Params
+
+// Argument number `index` as a number up to `max`; `default` when it is
+// absent, and -1 when it is not such a number.
+fn number_argument(index: i32, default: i32, max: i64) -> i32 {
+    var arg: bytes = seq_new()
+    if !args::get(index, &mut arg) {
+        return default
+    }
+    match std::parse_nonnegative_i64(&arg) {
+        Some(n) => {
+            if n <= max {
+                return n as i32
+            }
+        }
+        None => { }
+    }
+    return -1
+}
+
+// Append `text` as a JSON string.
+fn json_string(out: &mut bytes, text: &[u8]) {
+    let hex = "0123456789abcdef"
+    push(out, '"')
+    for c in text {
+        if c == '"' || c == '\\' {
+            push(out, '\\')
+            push(out, c)
+        } else if c < 32 {
+            std::append_str(out, "\\u00")
+            push(out, hex[c / 16])
+            push(out, hex[c % 16])
+        } else {
+            push(out, c)
+        }
+    }
+    push(out, '"')
+}
+
+fn handle(server: &mut Server, rt: &mut Runtime, router: &Router, conn: i64) {
+    var params = gabbro::params_new()
+    var route = -1
+    match gabbro::route(server, conn, router, &mut params) {
+        Found(id) => { route = id }
+        MethodNotAllowed => { }
+        NotFound => { }
+    }
+    if route == 0 {
+        let ok = gabbro::respond_text(server, rt, conn, 200, "hello from gabbro\n")
+    } else if route == 1 {
+        var text: bytes = seq_new()
+        std::append_str(&mut text, "hello, ")
+        let found = gabbro::param(&params, "name", &mut text)
+        push(text, '\n')
+        let ok = gabbro::respond_bytes(server, rt, conn, 200, "text/plain; charset=utf-8", &text)
+    } else if route == 2 {
+        var id: bytes = seq_new()
+        let found = gabbro::param(&params, "id", &mut id)
+        var fields: bytes = seq_new()
+        let asked = gabbro::query_param(server, conn, "fields", &mut fields)
+        var json: bytes = seq_new()
+        std::append_str(&mut json, "{\"id\":")
+        json_string(&mut json, &id)
+        std::append_str(&mut json, ",\"fields\":")
+        if asked {
+            json_string(&mut json, &fields)
+        } else {
+            std::append_str(&mut json, "null")
+        }
+        std::append_str(&mut json, "}\n")
+        let ok = gabbro::respond_json(server, rt, conn, 200, &json)
+    } else if route == 3 {
+        var body: bytes = seq_new()
+        gabbro::body(server, conn, &mut body)
+        let ok = gabbro::respond_bytes(server, rt, conn, 200, "application/octet-stream", &body)
+    } else if route == 4 {
+        let s = gabbro::server_stats(server)
+        var json: bytes = seq_new()
+        std::append_str(&mut json, "{\"accepted\":")
+        std::append_i64_decimal(&mut json, s.accepted)
+        std::append_str(&mut json, ",\"requests\":")
+        std::append_i64_decimal(&mut json, s.requests)
+        std::append_str(&mut json, ",\"rejected\":")
+        std::append_i64_decimal(&mut json, s.rejected)
+        std::append_str(&mut json, ",\"open\":")
+        std::append_i64_decimal(&mut json, s.open as i64)
+        std::append_str(&mut json, "}\n")
+        let ok = gabbro::respond_json(server, rt, conn, 200, &json)
+    } else if route == 5 {
+        let ok = gabbro::respond_text(server, rt, conn, 200, "stopping\n")
+        // Finish what is in flight, for at most two seconds.
+        gabbro::drain(server, rt, 2000)
+    } else {
+        // 404, or 405 with an Allow header.
+        let ok = gabbro::respond_no_route(server, rt, conn, router)
+    }
+}
+
+fn serve(rt: &mut Runtime, port: i32, header_timeout_ms: i32, max_connections: i32) -> i32 {
+    var config = gabbro::default_config()
+    config.header_timeout_ms = header_timeout_ms as i64
+    config.max_connections = max_connections
+    var server = gabbro::new_server(config)
+    var listener: i64 = 0
+    match gabbro::listen_loopback(&mut server, rt, port) {
+        Ok(l) => { listener = l }
+        Err(e) => {
+            let w = fs::write_str(2, "hello: cannot listen\n")
+            return 1
+        }
+    }
+    var banner: bytes = seq_new()
+    std::append_str(&mut banner, "listening on 127.0.0.1:")
+    std::append_i64_decimal(&mut banner, basalt::listener_port(rt, listener) as i64)
+    push(banner, '\n')
+    let w = fs::write_all(1, &banner)
+
+    // Route ids are 0, 1, 2, ... in the order of registration.
+    var router = gabbro::router_new(true)
+    let r0 = gabbro::add_route(&mut router, "GET /")
+    let r1 = gabbro::add_route(&mut router, "GET /hello/:name")
+    let r2 = gabbro::add_route(&mut router, "GET /users/:id")
+    let r3 = gabbro::add_route(&mut router, "POST /echo")
+    let r4 = gabbro::add_route(&mut router, "GET /stats")
+    let r5 = gabbro::add_route(&mut router, "GET /quit")
+
+    while true {
+        match gabbro::next(&mut server, rt) {
+            Request(conn) => { handle(&mut server, rt, &router, conn) }
+            Stopped => { break }
+            Done => { break }
+            _ => { }
+        }
+    }
+    let s = gabbro::server_stats(&server)
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "served ")
+    std::append_i64_decimal(&mut out, s.requests)
+    std::append_str(&mut out, " requests\n")
+    let w2 = fs::write_all(1, &out)
+    return 0
+}
+
+fn main() -> i32 {
+    let port = number_argument(1, 0, 65535)
+    let header_timeout_ms = number_argument(2, 10000, 3600000)
+    let max_connections = number_argument(3, 0, 1000000)
+    if port < 0 || header_timeout_ms < 0 || max_connections < 0 {
+        let w = fs::write_str(2, "usage: hello [PORT] [HEADER_TIMEOUT_MS] [MAX_CONNECTIONS]\n")
+        return 2
+    }
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            let code = serve(&mut rt, port, header_timeout_ms, max_connections)
+            basalt::shutdown(&mut rt)
+            return code
+        }
+        Err(e) => {
+            let w = fs::write_str(2, "hello: cannot create the runtime\n")
+            return 1
+        }
+    }
+}

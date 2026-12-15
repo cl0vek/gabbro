@@ -1,0 +1,4129 @@
+// Gabbro: an asynchronous HTTP/1.1 server library on the Basalt runtime.
+//
+// Four layers, each usable alone:
+//
+//   1. `Message`: an incremental HTTP/1.1 message parser that does no I/O.
+//      Feed it bytes in any pieces; it parses a request (or a response) head
+//      and decodes the body.
+//   2. `Response` and the `encode_*` functions: build response bytes.
+//   3. `Router`: method and path patterns to route ids.
+//   4. `Server`: many connections on one Basalt event loop. The program
+//      calls `gabbro::next` in a loop and gets a `Step`; it reads the
+//      request with accessors and answers with `respond`, at once or later.
+//
+// Framing decisions (RFC 9112 is "HTTP/1.1", RFC 9110 is "HTTP Semantics").
+// Wherever two readers of the same bytes could disagree about where a
+// message ends, the message is refused:
+//
+//   - Every line ends with CRLF. A bare LF is refused, although RFC 9112
+//     2.2 allows accepting it; a bare CR is refused as that section requires.
+//   - Empty lines before a request line are ignored (RFC 9112 2.2).
+//   - The request line is `method SP target SP HTTP/1.x` with single
+//     spaces (RFC 9112 3). `HTTP/1.x` with x above 1 is treated as 1.1;
+//     another major version is 505.
+//   - A header line is `name ":" OWS value OWS`. Whitespace before the
+//     colon is refused (RFC 9112 5.1). A value may hold HTAB, SP, visible
+//     ASCII and bytes 0x80-0xFF; NUL, CR, LF and other controls are refused.
+//   - Obsolete line folding (RFC 9112 5.2) is refused in a request and
+//     replaced by one space in a response.
+//   - `Content-Length` is 1 to 18 digits. A second `Content-Length` line,
+//     or a list such as `5, 5`, is refused even when the values agree
+//     (RFC 9112 6.3 allows either).
+//   - `Transfer-Encoding` must be exactly `chunked`. With other codings
+//     before a final `chunked` a request is 501 (RFC 9112 6.1); when
+//     `chunked` is not final or is repeated it is 400 (RFC 9112 6.3).
+//     In an HTTP/1.0 request it is refused (RFC 9112 6.1).
+//   - `Content-Length` together with `Transfer-Encoding` is refused
+//     (RFC 9112 6.3 allows refusing; this closes the CL.TE and TE.CL
+//     request-smuggling cases).
+//   - A chunk-size line is hex digits, then optionally `;` and an extension,
+//     which is ignored. Whitespace after the size is refused. Chunk data must
+//     be followed by exactly CRLF (RFC 9112 7.1).
+//   - Trailer fields are parsed and kept apart from the headers; they never
+//     change framing (RFC 9112 7.1.2).
+//   - An HTTP/1.1 request needs exactly one `Host` line (RFC 9112 3.2).
+//   - `Expect` other than `100-continue` is 417 (RFC 9110 10.1.1).
+
+use std::Option
+use std::Result
+use basalt::Runtime
+use basalt::Event
+use basalt::Error
+
+// ---------------------------------------------------------------------------
+// Byte classes
+// ---------------------------------------------------------------------------
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_alpha(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// A `tchar` of RFC 9110 5.6.2: the characters of a method or a field name.
+fn is_tchar(c: u8) -> bool {
+    if is_digit(c) || is_alpha(c) {
+        return true
+    }
+    if c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' {
+        return true
+    }
+    return c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+fn is_token(s: &[u8]) -> bool {
+    if len(s) == 0 {
+        return false
+    }
+    for c in s {
+        if !is_tchar(c) {
+            return false
+        }
+    }
+    return true
+}
+
+// The bytes a field value may hold: HTAB, SP, visible ASCII and obs-text.
+fn is_value_byte(c: u8) -> bool {
+    return c == '\t' || (c >= 32 && c != 127)
+}
+
+fn is_field_value(s: &[u8]) -> bool {
+    for c in s {
+        if !is_value_byte(c) {
+            return false
+        }
+    }
+    return true
+}
+
+fn hex_value(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c - '0') as i32
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a') as i32 + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A') as i32 + 10
+    }
+    return -1
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        return c + 32
+    }
+    return c
+}
+
+// Whether `a` equals the text `b`, ignoring ASCII case.
+fn eq_nocase(a: &[u8], b: &str) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    for i in 0..len(a) {
+        if lower(a[i]) != lower(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn find_byte(s: &[u8], c: u8, from: i32) -> i32 {
+    var i = from
+    while i < len(s) {
+        if s[i] == c {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn is_blank(c: u8) -> bool {
+    return c == ' ' || c == '\t'
+}
+
+// The first index in [a, b) that is not SP or HTAB, or b.
+fn skip_blank(s: &[u8], a: i32, b: i32) -> i32 {
+    var i = a
+    while i < b && is_blank(s[i]) {
+        i = i + 1
+    }
+    return i
+}
+
+// The end of [a, b) without trailing SP and HTAB.
+fn trim_end(s: &[u8], a: i32, b: i32) -> i32 {
+    var j = b
+    while j > a && is_blank(s[j - 1]) {
+        j = j - 1
+    }
+    return j
+}
+
+// 1 to 18 decimal digits as a number, or -1.
+fn parse_length(s: &[u8]) -> i64 {
+    if len(s) == 0 || len(s) > 18 {
+        return -1
+    }
+    var n: i64 = 0
+    for c in s {
+        if !is_digit(c) {
+            return -1
+        }
+        n = n * 10 + ((c - '0') as i64)
+    }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Parser types
+// ---------------------------------------------------------------------------
+
+/// Why a message was refused. `error_status` gives the HTTP status to answer
+/// with and `error_text` a short description.
+///   - `BadLineEnding`: a line ended with a bare LF;
+///   - `BadRequestLine`: not `method SP target SP version`;
+///   - `BadMethod`: the method is not a token;
+///   - `BadTarget`: the request target is malformed, or not allowed for the method;
+///   - `BadVersion`: the version is not `HTTP/d.d`;
+///   - `UnsupportedVersion`: the major version is not 1;
+///   - `TargetTooLong`: the request line is longer than `Limits.max_line`;
+///   - `HeadTooLarge`: a header line, the header count, the head or the
+///     trailer section passed its limit;
+///   - `BadHeader`: a field line is malformed (no colon, a bad name,
+///     whitespace before the colon, a control byte in the value);
+///   - `ObsoleteFold`: a continuation line where it is not accepted;
+///   - `BadContentLength`: `Content-Length` is not 1 to 18 digits;
+///   - `DuplicateContentLength`: more than one `Content-Length` line;
+///   - `ConflictingLength`: both `Content-Length` and `Transfer-Encoding`;
+///   - `BadTransferEncoding`: `chunked` is not the final coding, is repeated,
+///     the list is malformed, or the message is HTTP/1.0;
+///   - `UnsupportedTransferEncoding`: a coding other than `chunked`;
+///   - `BadHost`: `Host` is missing (HTTP/1.1), repeated or malformed;
+///   - `BadExpectation`: `Expect` is not `100-continue`;
+///   - `BadChunk`: a chunk-size line or a chunk terminator is malformed;
+///   - `BodyTooLarge`: the body is longer than `Limits.max_body`;
+///   - `BadStatusLine`: a response does not start with a valid status line;
+///   - `Truncated`: the input ended inside a message (see `finish`).
+pub enum ParseError {
+    BadLineEnding,
+    BadRequestLine,
+    BadMethod,
+    BadTarget,
+    BadVersion,
+    UnsupportedVersion,
+    TargetTooLong,
+    HeadTooLarge,
+    BadHeader,
+    ObsoleteFold,
+    BadContentLength,
+    DuplicateContentLength,
+    ConflictingLength,
+    BadTransferEncoding,
+    UnsupportedTransferEncoding,
+    BadHost,
+    BadExpectation,
+    BadChunk,
+    BodyTooLarge,
+    BadStatusLine,
+    Truncated,
+}
+
+/// The HTTP status a server answers a refused request with: 400, 413, 414,
+/// 417, 431, 501 or 505.
+pub fn error_status(e: ParseError) -> i32 {
+    match e {
+        UnsupportedVersion => { return 505 }
+        TargetTooLong => { return 414 }
+        HeadTooLarge => { return 431 }
+        UnsupportedTransferEncoding => { return 501 }
+        BadExpectation => { return 417 }
+        BodyTooLarge => { return 413 }
+        _ => { return 400 }
+    }
+}
+
+/// A short, fixed description of a `ParseError`, such as
+/// `"duplicate Content-Length"`. Each variant has its own text.
+pub fn error_text(e: ParseError) -> str {
+    match e {
+        BadLineEnding => { return "line not ended by CRLF" }
+        BadRequestLine => { return "malformed request line" }
+        BadMethod => { return "malformed method" }
+        BadTarget => { return "malformed request target" }
+        BadVersion => { return "malformed HTTP version" }
+        UnsupportedVersion => { return "unsupported HTTP version" }
+        TargetTooLong => { return "request line too long" }
+        HeadTooLarge => { return "header fields too large" }
+        BadHeader => { return "malformed header field" }
+        ObsoleteFold => { return "obsolete line folding" }
+        BadContentLength => { return "malformed Content-Length" }
+        DuplicateContentLength => { return "duplicate Content-Length" }
+        ConflictingLength => { return "both Content-Length and Transfer-Encoding" }
+        BadTransferEncoding => { return "malformed Transfer-Encoding" }
+        UnsupportedTransferEncoding => { return "unsupported transfer coding" }
+        BadHost => { return "missing or malformed Host" }
+        BadExpectation => { return "unsupported expectation" }
+        BadChunk => { return "malformed chunk" }
+        BodyTooLarge => { return "body too large" }
+        BadStatusLine => { return "malformed status line" }
+        Truncated => { return "message truncated" }
+    }
+}
+
+/// How far a `Message` has got (see `phase`).
+///   - `Head`: the start line and headers are not complete yet;
+///   - `Body`: the head is parsed and usable; the body is still arriving;
+///   - `Complete`: the whole message is parsed. `feed` consumes nothing more
+///     until `reset`;
+///   - `Failed(error)`: the message was refused. `feed` consumes nothing more.
+pub enum Phase {
+    Head,
+    Body,
+    Complete,
+    Failed(ParseError),
+}
+
+/// The form of a request target (RFC 9112 3.2).
+///   - `Origin`: `/path?query`, the usual form;
+///   - `Absolute`: `http://host/path?query`;
+///   - `Authority`: `host:port`, only with `CONNECT`;
+///   - `Asterisk`: `*`, only with `OPTIONS`.
+pub enum TargetForm {
+    Origin,
+    Absolute,
+    Authority,
+    Asterisk,
+}
+
+/// Size limits of the parser. A message over a limit fails with the error
+/// named here.
+///   - `max_line`: bytes in the request line (`TargetTooLong`, 414) and in
+///     each header, trailer or chunk-size line (`HeadTooLarge`, 431, or
+///     `BadChunk`), without the CRLF;
+///   - `max_headers`: header and trailer fields together (`HeadTooLarge`);
+///   - `max_head`: bytes of the whole head, lines and CRLFs (`HeadTooLarge`);
+///   - `max_trailer`: bytes of the trailer section (`HeadTooLarge`);
+///   - `max_body`: bytes of the decoded body (`BodyTooLarge`, 413). At most
+///     2147418112; a larger value is lowered to that.
+pub struct Limits {
+    max_line: i32,
+    max_headers: i32,
+    max_head: i32,
+    max_trailer: i32,
+    max_body: i64,
+}
+
+/// The default limits: lines of 8192 bytes, 100 fields, a head of 32768
+/// bytes, trailers of 8192 bytes, a body of 1 MiB.
+pub fn default_limits() -> Limits {
+    return Limits { max_line: 8192, max_headers: 100, max_head: 32768, max_trailer: 8192, max_body: 1048576 }
+}
+
+fn clean_limits(l: Limits) -> Limits {
+    var out = l
+    if out.max_line < 16 {
+        out.max_line = 16
+    }
+    if out.max_line > 1048576 {
+        out.max_line = 1048576
+    }
+    if out.max_headers < 0 {
+        out.max_headers = 0
+    }
+    if out.max_head < out.max_line + 4 {
+        out.max_head = out.max_line + 4
+    }
+    if out.max_head > 16777216 {
+        out.max_head = 16777216
+    }
+    if out.max_trailer < 0 {
+        out.max_trailer = 0
+    }
+    if out.max_body < 0 {
+        out.max_body = 0
+    }
+    if out.max_body > 2147418112 {
+        out.max_body = 2147418112
+    }
+    return out
+}
+
+// One header or trailer field: spans in `Message.text`.
+struct Field {
+    name_at: i32,
+    name_end: i32,
+    value_at: i32,
+    value_end: i32,
+}
+
+/// An incremental HTTP/1.1 message parser and the message it has parsed.
+/// Create it with `request_parser` or `response_parser`, give it bytes with
+/// `feed`, watch `phase`, and read the parts with the `msg_*` functions. The
+/// decoded body is the field `body`; the other fields are internal.
+pub struct Message {
+    body: bytes,
+    is_response: bool,
+    head_request: bool,
+    limits: Limits,
+    state: i32,
+    error: ParseError,
+    line: bytes,
+    head_bytes: i32,
+    trailer_bytes: i32,
+    text: bytes,
+    method_end: i32,
+    target_at: i32,
+    target_end: i32,
+    path_at: i32,
+    path_end: i32,
+    query_at: i32,
+    query_end: i32,
+    host_at: i32,
+    host_end: i32,
+    form: TargetForm,
+    minor: i32,
+    status: i32,
+    reason_at: i32,
+    fields: [Field],
+    header_count: i32,
+    content_length: i64,
+    chunked: bool,
+    keep_alive: bool,
+    expects_continue: bool,
+    is_head: bool,
+    is_connect: bool,
+    remaining: i64,
+}
+
+fn st_start() -> i32 { return 0 }
+fn st_headers() -> i32 { return 1 }
+fn st_fixed() -> i32 { return 2 }
+fn st_chunk_size() -> i32 { return 3 }
+fn st_chunk_data() -> i32 { return 4 }
+fn st_chunk_end() -> i32 { return 5 }
+fn st_trailers() -> i32 { return 6 }
+fn st_until_close() -> i32 { return 7 }
+fn st_complete() -> i32 { return 8 }
+fn st_failed() -> i32 { return 9 }
+
+fn new_message(limits: Limits, is_response: bool, head_request: bool) -> Message {
+    return Message {
+        body: seq_new(),
+        is_response: is_response,
+        head_request: head_request,
+        limits: clean_limits(limits),
+        state: st_start(),
+        error: ParseError::Truncated,
+        line: seq_new(),
+        head_bytes: 0,
+        trailer_bytes: 0,
+        text: seq_new(),
+        method_end: 0,
+        target_at: 0,
+        target_end: 0,
+        path_at: 0,
+        path_end: 0,
+        query_at: 0,
+        query_end: 0,
+        host_at: -1,
+        host_end: -1,
+        form: TargetForm::Origin,
+        minor: 1,
+        status: 0,
+        reason_at: 0,
+        fields: seq_new(),
+        header_count: 0,
+        content_length: -1,
+        chunked: false,
+        keep_alive: false,
+        expects_continue: false,
+        is_head: false,
+        is_connect: false,
+        remaining: 0,
+    }
+}
+
+/// A parser for one request. `limits` is cleaned first: values below the
+/// minimum (a `max_line` under 16, negative counts) are raised, and values
+/// too large for a buffer are lowered.
+pub fn request_parser(limits: Limits) -> Message {
+    return new_message(limits, false, false)
+}
+
+/// A parser for one response. Pass `head_request` as `true` when the
+/// response answers a `HEAD` request: such a response has no body whatever
+/// its headers say (RFC 9112 6.3). A response without `Content-Length` or
+/// `Transfer-Encoding` lasts until the connection closes: call `finish` at
+/// end of input.
+pub fn response_parser(limits: Limits, head_request: bool) -> Message {
+    return new_message(limits, true, head_request)
+}
+
+/// Forget the parsed message and start on the next one, keeping the kind
+/// (request or response) and the limits. Buffers are released.
+pub fn reset(m: &mut Message) {
+    m.body = seq_new()
+    m.state = st_start()
+    m.line = seq_new()
+    m.head_bytes = 0
+    m.trailer_bytes = 0
+    m.text = seq_new()
+    m.method_end = 0
+    m.target_at = 0
+    m.target_end = 0
+    m.path_at = 0
+    m.path_end = 0
+    m.query_at = 0
+    m.query_end = 0
+    m.host_at = -1
+    m.host_end = -1
+    m.form = TargetForm::Origin
+    m.minor = 1
+    m.status = 0
+    m.reason_at = 0
+    m.fields = seq_new()
+    m.header_count = 0
+    m.content_length = -1
+    m.chunked = false
+    m.keep_alive = false
+    m.expects_continue = false
+    m.is_head = false
+    m.is_connect = false
+    m.remaining = 0
+}
+
+/// For a response parser: whether the next response answers a `HEAD`
+/// request (see `response_parser`). Call it after `reset`.
+pub fn set_head_request(m: &mut Message, head_request: bool) {
+    m.head_request = head_request
+}
+
+fn fail(m: &mut Message, e: ParseError) {
+    m.state = st_failed()
+    m.error = e
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+// Returns the minor version of `HTTP/1.x` (0 to 9), -1 for something that is
+// not `HTTP/d.d`, and -2 for another major version.
+fn parse_version(v: &[u8]) -> i32 {
+    if len(v) != 8 || !std::bytes_starts_with_str(v, "HTTP/") {
+        return -1
+    }
+    if !is_digit(v[5]) || v[6] != '.' || !is_digit(v[7]) {
+        return -1
+    }
+    if v[5] != '1' {
+        return -2
+    }
+    return (v[7] - '0') as i32
+}
+
+// `host`, `host:port` or `[v6]:port`, without userinfo. An authority-form
+// target (`need_port`) must have a port.
+fn valid_authority(a: &[u8], need_port: bool) -> bool {
+    let n = len(a)
+    if n == 0 {
+        return false
+    }
+    var i = 0
+    if a[0] == '[' {
+        i = 1
+        while i < n && a[i] != ']' {
+            if hex_value(a[i]) < 0 && a[i] != ':' && a[i] != '.' {
+                return false
+            }
+            i = i + 1
+        }
+        if i >= n || i == 1 {
+            return false
+        }
+        i = i + 1
+    } else {
+        while i < n && a[i] != ':' {
+            let c = a[i]
+            if c <= 32 || c >= 127 || c == '/' || c == '?' || c == '#' || c == '@' || c == '[' || c == ']' || c == '\\' {
+                return false
+            }
+            i = i + 1
+        }
+        if i == 0 {
+            return false
+        }
+    }
+    if i == n {
+        return !need_port
+    }
+    if a[i] != ':' {
+        return false
+    }
+    let digits = n - i - 1
+    if digits > 5 || (need_port && digits == 0) {
+        return false
+    }
+    for k in i + 1..n {
+        if !is_digit(a[k]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Every `%` in a path must start a two-digit hex escape.
+fn valid_escapes(p: &[u8]) -> bool {
+    let n = len(p)
+    var i = 0
+    while i < n {
+        if p[i] == '%' {
+            if i + 2 >= n || hex_value(p[i + 1]) < 0 || hex_value(p[i + 2]) < 0 {
+                return false
+            }
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+    }
+    return true
+}
+
+// Parse the target of a request line into spans. `base` is where the target
+// starts in `m.text`.
+fn parse_target(m: &mut Message, t: &[u8], base: i32, is_options: bool) -> bool {
+    let n = len(t)
+    for c in t {
+        if c <= 32 || c >= 127 || c == '#' {
+            return false
+        }
+    }
+    m.path_at = base
+    m.path_end = base
+    m.query_at = base + n
+    m.query_end = base + n
+    if n == 1 && t[0] == '*' {
+        if !is_options {
+            return false
+        }
+        m.form = TargetForm::Asterisk
+        m.path_end = base + 1
+        return true
+    }
+    if m.is_connect {
+        if !valid_authority(t, true) {
+            return false
+        }
+        m.form = TargetForm::Authority
+        m.host_at = base
+        m.host_end = base + n
+        return true
+    }
+    var path_start = 0
+    if t[0] == '/' {
+        m.form = TargetForm::Origin
+    } else {
+        // absolute-form: scheme "://" authority [path] ["?" query]
+        let colon = find_byte(t, ':', 0)
+        if colon < 1 || colon + 2 >= n || t[colon + 1] != '/' || t[colon + 2] != '/' {
+            return false
+        }
+        if !is_alpha(t[0]) {
+            return false
+        }
+        for k in 1..colon {
+            let c = t[k]
+            if !is_alpha(c) && !is_digit(c) && c != '+' && c != '-' && c != '.' {
+                return false
+            }
+        }
+        let auth_at = colon + 3
+        var auth_end = auth_at
+        while auth_end < n && t[auth_end] != '/' && t[auth_end] != '?' {
+            auth_end = auth_end + 1
+        }
+        if !valid_authority(t[auth_at:auth_end], false) {
+            return false
+        }
+        m.form = TargetForm::Absolute
+        m.host_at = base + auth_at
+        m.host_end = base + auth_end
+        path_start = auth_end
+    }
+    var q = find_byte(t, '?', path_start)
+    if q < 0 {
+        q = n
+    } else {
+        m.query_at = base + q + 1
+    }
+    if !valid_escapes(t[path_start:q]) {
+        return false
+    }
+    m.path_at = base + path_start
+    m.path_end = base + q
+    return true
+}
+
+fn request_line(m: &mut Message, content: &[u8]) {
+    let n = len(content)
+    if n == 0 {
+        // RFC 9112 2.2: ignore empty lines before the request line.
+        return
+    }
+    let sp1 = find_byte(content, ' ', 0)
+    if sp1 < 0 {
+        fail(m, ParseError::BadRequestLine)
+        return
+    }
+    let sp2 = find_byte(content, ' ', sp1 + 1)
+    if sp2 < 0 || sp2 == sp1 + 1 || find_byte(content, ' ', sp2 + 1) >= 0 {
+        fail(m, ParseError::BadRequestLine)
+        return
+    }
+    let method = content[0:sp1]
+    if !is_token(method) {
+        fail(m, ParseError::BadMethod)
+        return
+    }
+    let minor = parse_version(content[sp2 + 1:n])
+    if minor == -2 {
+        fail(m, ParseError::UnsupportedVersion)
+        return
+    }
+    if minor < 0 {
+        fail(m, ParseError::BadVersion)
+        return
+    }
+    m.minor = minor
+    if minor > 1 {
+        m.minor = 1
+    }
+    m.is_head = std::bytes_eq_str(method, "HEAD")
+    m.is_connect = std::bytes_eq_str(method, "CONNECT")
+    std::append_byte_slice(&mut m.text, content[0:sp2])
+    m.method_end = sp1
+    m.target_at = sp1 + 1
+    m.target_end = sp2
+    if !parse_target(m, content[sp1 + 1:sp2], sp1 + 1, std::bytes_eq_str(method, "OPTIONS")) {
+        fail(m, ParseError::BadTarget)
+        return
+    }
+    m.state = st_headers()
+}
+
+fn status_line(m: &mut Message, content: &[u8]) {
+    let n = len(content)
+    if n < 12 || content[8] != ' ' {
+        fail(m, ParseError::BadStatusLine)
+        return
+    }
+    let minor = parse_version(content[0:8])
+    if minor < 0 {
+        fail(m, ParseError::BadStatusLine)
+        return
+    }
+    m.minor = minor
+    if minor > 1 {
+        m.minor = 1
+    }
+    var code = 0
+    for k in 9..12 {
+        if !is_digit(content[k]) {
+            fail(m, ParseError::BadStatusLine)
+            return
+        }
+        code = code * 10 + ((content[k] - '0') as i32)
+    }
+    if code < 100 {
+        fail(m, ParseError::BadStatusLine)
+        return
+    }
+    m.status = code
+    if n > 12 {
+        if content[12] != ' ' || !is_field_value(content[13:n]) {
+            fail(m, ParseError::BadStatusLine)
+            return
+        }
+        std::append_byte_slice(&mut m.text, content[13:n])
+    }
+    m.reason_at = len(m.text)
+    m.state = st_headers()
+}
+
+// What the header fields say about framing and the connection.
+struct HeadFacts {
+    failed: bool,
+    error: ParseError,
+    content_length: i64,
+    lengths: i32,
+    codings: i32,
+    chunked_codings: i32,
+    last_chunked: bool,
+    bad_coding_list: bool,
+    close: bool,
+    keep_alive: bool,
+    expect_continue: bool,
+    bad_expect: bool,
+    hosts: i32,
+    bad_host: bool,
+}
+
+// Count the transfer codings in one `Transfer-Encoding` value.
+fn scan_codings(v: &[u8], facts: &mut HeadFacts) {
+    let n = len(v)
+    var i = 0
+    while i <= n {
+        var j = i
+        while j < n && v[j] != ',' {
+            j = j + 1
+        }
+        let a = skip_blank(v, i, j)
+        let b = trim_end(v, a, j)
+        if a == b {
+            // An empty list element could hide a coding from another reader.
+            facts.bad_coding_list = true
+        } else {
+            facts.codings = facts.codings + 1
+            facts.last_chunked = eq_nocase(v[a:b], "chunked")
+            if facts.last_chunked {
+                facts.chunked_codings = facts.chunked_codings + 1
+            }
+        }
+        i = j + 1
+    }
+}
+
+// Note `close` and `keep-alive` among the options of a `Connection` value.
+fn scan_connection(v: &[u8], facts: &mut HeadFacts) {
+    let n = len(v)
+    var i = 0
+    while i <= n {
+        var j = i
+        while j < n && v[j] != ',' {
+            j = j + 1
+        }
+        let a = skip_blank(v, i, j)
+        let b = trim_end(v, a, j)
+        if eq_nocase(v[a:b], "close") {
+            facts.close = true
+        } else if eq_nocase(v[a:b], "keep-alive") {
+            facts.keep_alive = true
+        }
+        i = j + 1
+    }
+}
+
+fn scan_fields(m: &Message) -> HeadFacts {
+    var facts = HeadFacts {
+        failed: false,
+        error: ParseError::BadHeader,
+        content_length: -1,
+        lengths: 0,
+        codings: 0,
+        chunked_codings: 0,
+        last_chunked: false,
+        bad_coding_list: false,
+        close: false,
+        keep_alive: false,
+        expect_continue: false,
+        bad_expect: false,
+        hosts: 0,
+        bad_host: false,
+    }
+    var transfer_lines = 0
+    for i in 0..len(m.fields) {
+        let f = m.fields[i]
+        let name = m.text[f.name_at:f.name_end]
+        let value = m.text[f.value_at:f.value_end]
+        if eq_nocase(name, "content-length") {
+            facts.lengths = facts.lengths + 1
+            facts.content_length = parse_length(value)
+            if facts.content_length < 0 && !facts.failed {
+                facts.failed = true
+                facts.error = ParseError::BadContentLength
+            }
+        } else if eq_nocase(name, "transfer-encoding") {
+            transfer_lines = transfer_lines + 1
+            scan_codings(value, &mut facts)
+        } else if eq_nocase(name, "connection") {
+            scan_connection(value, &mut facts)
+        } else if eq_nocase(name, "expect") {
+            if eq_nocase(value, "100-continue") {
+                facts.expect_continue = true
+            } else {
+                facts.bad_expect = true
+            }
+        } else if eq_nocase(name, "host") {
+            facts.hosts = facts.hosts + 1
+            if len(value) > 0 && !valid_authority(value, false) {
+                facts.bad_host = true
+            }
+        }
+    }
+    if facts.failed {
+        return facts
+    }
+    if facts.lengths > 1 {
+        facts.failed = true
+        facts.error = ParseError::DuplicateContentLength
+        return facts
+    }
+    if transfer_lines > 0 {
+        if facts.lengths > 0 {
+            facts.failed = true
+            facts.error = ParseError::ConflictingLength
+        } else if facts.bad_coding_list || !facts.last_chunked || facts.chunked_codings != 1 {
+            facts.failed = true
+            facts.error = ParseError::BadTransferEncoding
+        } else if facts.codings != 1 {
+            facts.failed = true
+            facts.error = ParseError::UnsupportedTransferEncoding
+        }
+    }
+    return facts
+}
+
+// The blank line after the headers: decide how the body is framed
+// (RFC 9112 6.3).
+fn finish_head(m: &mut Message) {
+    let facts = scan_fields(m)
+    m.header_count = len(m.fields)
+    if facts.failed {
+        fail(m, facts.error)
+        return
+    }
+    let has_coding = facts.codings > 0
+    if m.is_response {
+        m.keep_alive = !facts.close && (m.minor >= 1 || facts.keep_alive)
+        m.content_length = facts.content_length
+        let bodyless = m.head_request || m.status < 200 || m.status == 204 || m.status == 304
+        if bodyless {
+            m.state = st_complete()
+        } else if has_coding {
+            m.chunked = true
+            m.state = st_chunk_size()
+        } else if facts.content_length >= 0 {
+            start_fixed(m, facts.content_length)
+        } else {
+            m.keep_alive = false
+            m.state = st_until_close()
+        }
+        return
+    }
+    if facts.hosts > 1 || facts.bad_host || (facts.hosts == 0 && m.minor >= 1) {
+        fail(m, ParseError::BadHost)
+        return
+    }
+    if m.minor >= 1 {
+        if facts.bad_expect {
+            fail(m, ParseError::BadExpectation)
+            return
+        }
+        m.expects_continue = facts.expect_continue
+        m.keep_alive = !facts.close
+    } else {
+        m.keep_alive = facts.keep_alive && !facts.close
+    }
+    if has_coding {
+        if m.minor == 0 {
+            // RFC 9112 6.1: Transfer-Encoding in an HTTP/1.0 message is faulty framing.
+            fail(m, ParseError::BadTransferEncoding)
+            return
+        }
+        m.chunked = true
+        m.state = st_chunk_size()
+        return
+    }
+    m.content_length = facts.content_length
+    if facts.content_length > 0 {
+        start_fixed(m, facts.content_length)
+    } else {
+        m.state = st_complete()
+    }
+}
+
+fn start_fixed(m: &mut Message, length: i64) {
+    if length > m.limits.max_body {
+        fail(m, ParseError::BodyTooLarge)
+    } else if length == 0 {
+        m.state = st_complete()
+    } else {
+        m.remaining = length
+        m.state = st_fixed()
+    }
+}
+
+// One header or trailer line, without its CRLF.
+fn field_line(m: &mut Message, content: &[u8], trailer: bool) {
+    let n = len(content)
+    if n == 0 {
+        if trailer {
+            m.state = st_complete()
+        } else {
+            finish_head(m)
+        }
+        return
+    }
+    if is_blank(content[0]) {
+        // RFC 9112 5.2: refuse a fold in a request; in a response replace
+        // it with a space. Trailers are never unfolded.
+        if !m.is_response || trailer || len(m.fields) == 0 || !is_field_value(content) {
+            fail(m, ParseError::ObsoleteFold)
+            return
+        }
+        let a = skip_blank(content, 0, n)
+        let b = trim_end(content, a, n)
+        let last = len(m.fields) - 1
+        if a < b {
+            if m.fields[last].value_end > m.fields[last].value_at {
+                push(m.text, ' ')
+            }
+            std::append_byte_slice(&mut m.text, content[a:b])
+            m.fields[last].value_end = len(m.text)
+        }
+        return
+    }
+    let colon = find_byte(content, ':', 0)
+    if colon < 1 || !is_token(content[0:colon]) {
+        fail(m, ParseError::BadHeader)
+        return
+    }
+    let a = skip_blank(content, colon + 1, n)
+    let b = trim_end(content, a, n)
+    if !is_field_value(content[a:b]) {
+        fail(m, ParseError::BadHeader)
+        return
+    }
+    if len(m.fields) >= m.limits.max_headers {
+        fail(m, ParseError::HeadTooLarge)
+        return
+    }
+    let name_at = len(m.text)
+    std::append_byte_slice(&mut m.text, content[0:colon])
+    let value_at = len(m.text)
+    std::append_byte_slice(&mut m.text, content[a:b])
+    push(m.fields, Field { name_at: name_at, name_end: value_at, value_at: value_at, value_end: len(m.text) })
+}
+
+// A chunk-size line: hex digits, then optionally ";" and an ignored extension.
+fn chunk_size_line(m: &mut Message, content: &[u8]) {
+    let n = len(content)
+    var i = 0
+    var size: i64 = 0
+    while i < n && hex_value(content[i]) >= 0 {
+        if i >= 15 {
+            fail(m, ParseError::BadChunk)
+            return
+        }
+        size = size * 16 + (hex_value(content[i]) as i64)
+        i = i + 1
+    }
+    if i == 0 {
+        fail(m, ParseError::BadChunk)
+        return
+    }
+    if i < n {
+        if content[i] != ';' || !is_field_value(content[i:n]) {
+            fail(m, ParseError::BadChunk)
+            return
+        }
+    }
+    if size == 0 {
+        m.state = st_trailers()
+        return
+    }
+    if (len(m.body) as i64) + size > m.limits.max_body {
+        fail(m, ParseError::BodyTooLarge)
+        return
+    }
+    m.remaining = size
+    m.state = st_chunk_data()
+}
+
+// The error for a line over `max_line` in the current state.
+fn long_line_error(m: &Message) -> ParseError {
+    if m.state == st_start() {
+        if m.is_response {
+            return ParseError::BadStatusLine
+        }
+        return ParseError::TargetTooLong
+    }
+    if m.state == st_chunk_size() {
+        return ParseError::BadChunk
+    }
+    return ParseError::HeadTooLarge
+}
+
+// A complete line, with its LF.
+fn line_done(m: &mut Message, line: &[u8]) {
+    let n = len(line)
+    let st = m.state
+    if st == st_chunk_end() {
+        if n == 2 && line[0] == '\r' {
+            m.state = st_chunk_size()
+        } else {
+            fail(m, ParseError::BadChunk)
+        }
+        return
+    }
+    if n - 2 > m.limits.max_line {
+        let e = long_line_error(m)
+        fail(m, e)
+        return
+    }
+    if st == st_trailers() {
+        m.trailer_bytes = m.trailer_bytes + n
+        if m.trailer_bytes > m.limits.max_trailer {
+            fail(m, ParseError::HeadTooLarge)
+            return
+        }
+    } else if st != st_chunk_size() {
+        m.head_bytes = m.head_bytes + n
+        if m.head_bytes > m.limits.max_head {
+            fail(m, ParseError::HeadTooLarge)
+            return
+        }
+    }
+    if n < 2 || line[n - 2] != '\r' {
+        fail(m, ParseError::BadLineEnding)
+        return
+    }
+    let content = line[0:n - 2]
+    if st == st_start() {
+        if m.is_response {
+            status_line(m, content)
+        } else {
+            request_line(m, content)
+        }
+    } else if st == st_headers() {
+        field_line(m, content, false)
+    } else if st == st_trailers() {
+        field_line(m, content, true)
+    } else {
+        chunk_size_line(m, content)
+    }
+}
+
+// After buffering part of a line: fail early when it can no longer fit.
+fn check_partial(m: &mut Message) {
+    let n = len(m.line)
+    let st = m.state
+    if st == st_chunk_end() {
+        if n > 1 || m.line[0] != '\r' {
+            fail(m, ParseError::BadChunk)
+        }
+        return
+    }
+    if n > m.limits.max_line + 1 {
+        let e = long_line_error(m)
+        fail(m, e)
+        return
+    }
+    if st == st_trailers() {
+        if m.trailer_bytes + n > m.limits.max_trailer + 1 {
+            fail(m, ParseError::HeadTooLarge)
+        }
+    } else if st != st_chunk_size() {
+        if m.head_bytes + n > m.limits.max_head + 1 {
+            fail(m, ParseError::HeadTooLarge)
+        }
+    }
+}
+
+// Move body bytes from `input` to the body. Returns how many were used.
+fn take_body(m: &mut Message, input: &[u8]) -> i32 {
+    let n = len(input)
+    if m.state == st_until_close() {
+        let room = m.limits.max_body - (len(m.body) as i64)
+        if (n as i64) > room {
+            // Keep what fits, so the result does not depend on how the
+            // input was split.
+            std::append_byte_slice(&mut m.body, input[0:room as i32])
+            fail(m, ParseError::BodyTooLarge)
+            return room as i32
+        }
+        std::append_byte_slice(&mut m.body, input)
+        return n
+    }
+    var k = n
+    if (k as i64) > m.remaining {
+        k = m.remaining as i32
+    }
+    std::append_byte_slice(&mut m.body, input[0:k])
+    m.remaining = m.remaining - (k as i64)
+    if m.remaining == 0 {
+        if m.state == st_fixed() {
+            m.state = st_complete()
+        } else {
+            m.state = st_chunk_end()
+        }
+    }
+    return k
+}
+
+/// Give the parser more bytes of the message. Returns how many bytes of
+/// `input` it consumed: all of them, unless the message became `Complete`
+/// (the rest belongs to the next message) or `Failed`. The result does not
+/// depend on how the bytes are split between calls. Linear in the bytes
+/// consumed; a line split across calls is copied once more.
+pub fn feed(m: &mut Message, input: &[u8]) -> i32 {
+    let n = len(input)
+    var pos = 0
+    while pos < n {
+        let st = m.state
+        if st == st_complete() || st == st_failed() {
+            break
+        }
+        if st == st_fixed() || st == st_chunk_data() || st == st_until_close() {
+            pos = pos + take_body(m, input[pos:n])
+            continue
+        }
+        var i = pos
+        while i < n && input[i] != '\n' {
+            i = i + 1
+        }
+        if i == n {
+            std::append_byte_slice(&mut m.line, input[pos:n])
+            pos = n
+            check_partial(m)
+        } else if len(m.line) == 0 {
+            line_done(m, input[pos:i + 1])
+            pos = i + 1
+        } else {
+            std::append_byte_slice(&mut m.line, input[pos:i + 1])
+            let whole = std::clone_bytes(&m.line)
+            m.line = seq_new()
+            line_done(m, &whole)
+            pos = i + 1
+        }
+    }
+    return pos
+}
+
+/// Tell the parser the input has ended (the peer closed). A response that
+/// lasts until the connection closes becomes `Complete`. A parser that has
+/// not consumed a byte of a message stays as it is. Any other unfinished
+/// message fails with `Truncated`.
+pub fn finish(m: &mut Message) {
+    if m.state == st_until_close() {
+        m.state = st_complete()
+    } else if m.state != st_complete() && m.state != st_failed() && msg_started(m) {
+        fail(m, ParseError::Truncated)
+    }
+}
+
+/// How far the message has got: see `Phase`.
+pub fn phase(m: &Message) -> Phase {
+    let st = m.state
+    if st == st_complete() {
+        return Phase::Complete
+    }
+    if st == st_failed() {
+        return Phase::Failed(m.error)
+    }
+    if st == st_start() || st == st_headers() {
+        return Phase::Head
+    }
+    return Phase::Body
+}
+
+/// Whether any byte of the current message has been consumed.
+pub fn msg_started(m: &Message) -> bool {
+    return m.state != st_start() || m.head_bytes > 0 || len(m.line) > 0
+}
+
+// ---------------------------------------------------------------------------
+// The parsed message
+// ---------------------------------------------------------------------------
+
+fn head_ready(m: &Message) -> bool {
+    return m.state != st_start() && m.state != st_failed()
+}
+
+/// Append the request method, such as `GET`, to `out`. Nothing before the
+/// request line is parsed, and nothing for a response.
+pub fn msg_method(m: &Message, out: &mut bytes) {
+    if head_ready(m) && !m.is_response {
+        std::append_byte_slice(out, m.text[0:m.method_end])
+    }
+}
+
+/// Whether the request method is exactly `name` (methods are case-sensitive).
+pub fn msg_method_is(m: &Message, name: &str) -> bool {
+    return head_ready(m) && !m.is_response && std::bytes_eq_str(m.text[0:m.method_end], name)
+}
+
+/// Append the request target as it was sent, such as `/a%20b?x=1`.
+pub fn msg_target(m: &Message, out: &mut bytes) {
+    if head_ready(m) && !m.is_response {
+        std::append_byte_slice(out, m.text[m.target_at:m.target_end])
+    }
+}
+
+/// The form of the request target. `Origin` before the request line is parsed.
+pub fn msg_form(m: &Message) -> TargetForm {
+    return m.form
+}
+
+/// Append the path of the request target, still percent-encoded: the part
+/// before `?`. For an absolute-form target without a path it is `/`; for
+/// `*` it is `*`; for an authority-form target it is empty. Its escapes
+/// are well formed (`percent_decode` cannot fail on it).
+pub fn msg_path(m: &Message, out: &mut bytes) {
+    if !head_ready(m) || m.is_response {
+        return
+    }
+    if m.path_at == m.path_end {
+        match m.form {
+            Absolute => { push(out, '/') }
+            _ => { }
+        }
+        return
+    }
+    std::append_byte_slice(out, m.text[m.path_at:m.path_end])
+}
+
+/// Append the query of the request target, still encoded: the part after the
+/// first `?`, or nothing.
+pub fn msg_query(m: &Message, out: &mut bytes) {
+    if head_ready(m) && !m.is_response {
+        std::append_byte_slice(out, m.text[m.query_at:m.query_end])
+    }
+}
+
+/// Append the host the request is for: the authority of an absolute-form or
+/// authority-form target, which overrides `Host` (RFC 9112 3.2.2), else the
+/// `Host` header. Returns `false`, appending nothing, when there is neither.
+pub fn msg_host(m: &Message, out: &mut bytes) -> bool {
+    if !head_ready(m) || m.is_response {
+        return false
+    }
+    if m.host_at >= 0 {
+        std::append_byte_slice(out, m.text[m.host_at:m.host_end])
+        return true
+    }
+    return msg_header(m, "host", out)
+}
+
+/// The minor HTTP version: 0 for `HTTP/1.0`, 1 for `HTTP/1.1` and above.
+pub fn msg_minor(m: &Message) -> i32 {
+    return m.minor
+}
+
+/// The status code of a response (100 to 999), or 0 for a request or before
+/// the status line is parsed.
+pub fn msg_status(m: &Message) -> i32 {
+    return m.status
+}
+
+/// Append the reason phrase of a response, which may be empty.
+pub fn msg_reason(m: &Message, out: &mut bytes) {
+    if head_ready(m) && m.is_response {
+        std::append_byte_slice(out, m.text[0:m.reason_at])
+    }
+}
+
+/// How many header fields the message has (trailers are not counted). It is
+/// final once the phase is `Body` or `Complete`.
+pub fn msg_header_count(m: &Message) -> i32 {
+    if m.state == st_headers() {
+        return len(m.fields)
+    }
+    return m.header_count
+}
+
+/// Append the name of header `index` (0 is the first), as it was sent.
+/// Returns `false` when there is no such header.
+pub fn msg_header_name(m: &Message, index: i32, out: &mut bytes) -> bool {
+    if index < 0 || index >= msg_header_count(m) {
+        return false
+    }
+    let f = m.fields[index]
+    std::append_byte_slice(out, m.text[f.name_at:f.name_end])
+    return true
+}
+
+/// Append the value of header `index`, without surrounding whitespace.
+/// Returns `false` when there is no such header.
+pub fn msg_header_value(m: &Message, index: i32, out: &mut bytes) -> bool {
+    if index < 0 || index >= msg_header_count(m) {
+        return false
+    }
+    let f = m.fields[index]
+    std::append_byte_slice(out, m.text[f.value_at:f.value_end])
+    return true
+}
+
+fn find_field(m: &Message, name: &str, from: i32, to: i32, out: &mut bytes) -> bool {
+    var found = false
+    for i in from..to {
+        let f = m.fields[i]
+        if eq_nocase(m.text[f.name_at:f.name_end], name) {
+            if found {
+                std::append_str(out, ", ")
+            }
+            std::append_byte_slice(out, m.text[f.value_at:f.value_end])
+            found = true
+        }
+    }
+    return found
+}
+
+/// Append the value of the header called `name` (case-insensitive) to `out`
+/// and return `true`, or return `false` when the message has none. Several
+/// lines with that name are joined with `, ` in order (RFC 9110 5.3); read
+/// them one by one with `msg_header_value` where that matters, as for
+/// `Set-Cookie`. Linear in the number of headers.
+pub fn msg_header(m: &Message, name: &str, out: &mut bytes) -> bool {
+    return find_field(m, name, 0, msg_header_count(m), out)
+}
+
+/// Like `msg_header`, for the trailer fields that followed a chunked body.
+/// They are complete once the phase is `Complete`.
+pub fn msg_trailer(m: &Message, name: &str, out: &mut bytes) -> bool {
+    if m.state != st_complete() {
+        return false
+    }
+    return find_field(m, name, m.header_count, len(m.fields), out)
+}
+
+/// The value of `Content-Length`, or -1 when the message has none (also for
+/// a chunked message).
+pub fn msg_content_length(m: &Message) -> i64 {
+    return m.content_length
+}
+
+/// Whether the body uses the chunked transfer coding.
+pub fn msg_is_chunked(m: &Message) -> bool {
+    return m.chunked
+}
+
+/// Whether the connection can be used for another message after this one
+/// (RFC 9112 9.3): HTTP/1.1 without `Connection: close`, or HTTP/1.0 with
+/// `Connection: keep-alive`. `false` for a response that lasts until the
+/// connection closes, and before the head is parsed.
+pub fn msg_keep_alive(m: &Message) -> bool {
+    return m.keep_alive
+}
+
+/// Whether an HTTP/1.1 request carries `Expect: 100-continue`. In an
+/// HTTP/1.0 request the header is ignored (RFC 9110 10.1.1).
+pub fn msg_expects_continue(m: &Message) -> bool {
+    return m.expects_continue
+}
+
+/// Append the decoded body received so far to `out`. Linear in its length;
+/// to avoid the copy, read the field `body`.
+pub fn msg_body(m: &Message, out: &mut bytes) {
+    std::append_bytes(out, &m.body)
+}
+
+// ---------------------------------------------------------------------------
+// Percent-decoding and query strings
+// ---------------------------------------------------------------------------
+
+/// Decode `%XX` escapes in `input` onto the end of `out`. Returns `false`,
+/// appending nothing, when a `%` is not followed by two hex digits. `+` is
+/// left as it is. The result may hold any byte, including NUL and `/`.
+pub fn percent_decode(input: &[u8], out: &mut bytes) -> bool {
+    if !valid_escapes(input) {
+        return false
+    }
+    let n = len(input)
+    var i = 0
+    while i < n {
+        if input[i] == '%' {
+            push(out, (hex_value(input[i + 1]) * 16 + hex_value(input[i + 2])) as u8)
+            i = i + 3
+        } else {
+            push(out, input[i])
+            i = i + 1
+        }
+    }
+    return true
+}
+
+// Decode a form-encoded name or value: `+` is a space, `%XX` an escape, and
+// a malformed escape is kept as it is.
+fn form_decode(input: &[u8], out: &mut bytes) {
+    let n = len(input)
+    var i = 0
+    while i < n {
+        let c = input[i]
+        if c == '+' {
+            push(out, ' ')
+            i = i + 1
+        } else if c == '%' && i + 2 < n && hex_value(input[i + 1]) >= 0 && hex_value(input[i + 2]) >= 0 {
+            push(out, (hex_value(input[i + 1]) * 16 + hex_value(input[i + 2])) as u8)
+            i = i + 3
+        } else {
+            push(out, c)
+            i = i + 1
+        }
+    }
+}
+
+/// Read pair number `index` (0 is the first) of a query string or an
+/// `application/x-www-form-urlencoded` body such as `a=1&b=two+words`. The
+/// decoded name and value are appended to `name` and `value`; a pair without
+/// `=` has an empty value. Empty pairs (`&&`) are skipped. Returns `false`
+/// when there are not that many pairs. `+` decodes to a space and a
+/// malformed `%` escape is kept as it is. Linear in `query` for each call.
+pub fn query_pair(query: &[u8], index: i32, name: &mut bytes, value: &mut bytes) -> bool {
+    let n = len(query)
+    var i = 0
+    var seen = 0
+    while i < n {
+        var j = i
+        while j < n && query[j] != '&' {
+            j = j + 1
+        }
+        if j > i {
+            if seen == index {
+                var eq = find_byte(query[i:j], '=', 0)
+                if eq < 0 {
+                    eq = j - i
+                } else {
+                    form_decode(query[i + eq + 1:j], value)
+                }
+                form_decode(query[i:i + eq], name)
+                return index >= 0
+            }
+            seen = seen + 1
+        }
+        i = j + 1
+    }
+    return false
+}
+
+/// Find the first pair called `name` in a query string or form body and
+/// append its decoded value to `out`. Returns `false` when there is none.
+/// Decoding is as in `query_pair`. Linear in `query`.
+pub fn query_get(query: &[u8], name: &str, out: &mut bytes) -> bool {
+    var index = 0
+    while true {
+        var key: bytes = seq_new()
+        var value: bytes = seq_new()
+        if !query_pair(query, index, &mut key, &mut value) {
+            return false
+        }
+        if std::bytes_eq_str(&key, name) {
+            std::append_bytes(out, &value)
+            return true
+        }
+        index = index + 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Writing responses
+// ---------------------------------------------------------------------------
+
+/// The reason phrase registered for a status code (the IANA HTTP Status Code
+/// Registry), such as `"Not Found"` for 404. Empty for an unregistered code.
+pub fn reason_phrase(status: i32) -> str {
+    if status == 100 {
+        return "Continue"
+    }
+    if status == 101 {
+        return "Switching Protocols"
+    }
+    if status == 102 {
+        return "Processing"
+    }
+    if status == 103 {
+        return "Early Hints"
+    }
+    if status == 200 {
+        return "OK"
+    }
+    if status == 201 {
+        return "Created"
+    }
+    if status == 202 {
+        return "Accepted"
+    }
+    if status == 203 {
+        return "Non-Authoritative Information"
+    }
+    if status == 204 {
+        return "No Content"
+    }
+    if status == 205 {
+        return "Reset Content"
+    }
+    if status == 206 {
+        return "Partial Content"
+    }
+    if status == 207 {
+        return "Multi-Status"
+    }
+    if status == 208 {
+        return "Already Reported"
+    }
+    if status == 226 {
+        return "IM Used"
+    }
+    if status == 300 {
+        return "Multiple Choices"
+    }
+    if status == 301 {
+        return "Moved Permanently"
+    }
+    if status == 302 {
+        return "Found"
+    }
+    if status == 303 {
+        return "See Other"
+    }
+    if status == 304 {
+        return "Not Modified"
+    }
+    if status == 305 {
+        return "Use Proxy"
+    }
+    if status == 307 {
+        return "Temporary Redirect"
+    }
+    if status == 308 {
+        return "Permanent Redirect"
+    }
+    if status == 400 {
+        return "Bad Request"
+    }
+    if status == 401 {
+        return "Unauthorized"
+    }
+    if status == 402 {
+        return "Payment Required"
+    }
+    if status == 403 {
+        return "Forbidden"
+    }
+    if status == 404 {
+        return "Not Found"
+    }
+    if status == 405 {
+        return "Method Not Allowed"
+    }
+    if status == 406 {
+        return "Not Acceptable"
+    }
+    if status == 407 {
+        return "Proxy Authentication Required"
+    }
+    if status == 408 {
+        return "Request Timeout"
+    }
+    if status == 409 {
+        return "Conflict"
+    }
+    if status == 410 {
+        return "Gone"
+    }
+    if status == 411 {
+        return "Length Required"
+    }
+    if status == 412 {
+        return "Precondition Failed"
+    }
+    if status == 413 {
+        return "Content Too Large"
+    }
+    if status == 414 {
+        return "URI Too Long"
+    }
+    if status == 415 {
+        return "Unsupported Media Type"
+    }
+    if status == 416 {
+        return "Range Not Satisfiable"
+    }
+    if status == 417 {
+        return "Expectation Failed"
+    }
+    if status == 421 {
+        return "Misdirected Request"
+    }
+    if status == 422 {
+        return "Unprocessable Content"
+    }
+    if status == 423 {
+        return "Locked"
+    }
+    if status == 424 {
+        return "Failed Dependency"
+    }
+    if status == 425 {
+        return "Too Early"
+    }
+    if status == 426 {
+        return "Upgrade Required"
+    }
+    if status == 428 {
+        return "Precondition Required"
+    }
+    if status == 429 {
+        return "Too Many Requests"
+    }
+    if status == 431 {
+        return "Request Header Fields Too Large"
+    }
+    if status == 451 {
+        return "Unavailable For Legal Reasons"
+    }
+    if status == 500 {
+        return "Internal Server Error"
+    }
+    if status == 501 {
+        return "Not Implemented"
+    }
+    if status == 502 {
+        return "Bad Gateway"
+    }
+    if status == 503 {
+        return "Service Unavailable"
+    }
+    if status == 504 {
+        return "Gateway Timeout"
+    }
+    if status == 505 {
+        return "HTTP Version Not Supported"
+    }
+    if status == 506 {
+        return "Variant Also Negotiates"
+    }
+    if status == 507 {
+        return "Insufficient Storage"
+    }
+    if status == 508 {
+        return "Loop Detected"
+    }
+    if status == 510 {
+        return "Not Extended"
+    }
+    if status == 511 {
+        return "Network Authentication Required"
+    }
+    return ""
+}
+
+/// A response being built: a status code and header lines. Create it with
+/// `response`, add headers with `add_header`, and send it with `respond` or
+/// `begin_response`, or turn it into bytes with `encode_response`. The
+/// fields are internal.
+pub struct Response {
+    status: i32,
+    lines: bytes,
+    close: bool,
+}
+
+/// A response with the given status and no headers. A status outside 100 to
+/// 999 becomes 500.
+pub fn response(status: i32) -> Response {
+    var code = status
+    if code < 100 || code > 999 {
+        code = 500
+    }
+    return Response { status: code, lines: seq_new(), close: false }
+}
+
+/// The status code of a response.
+pub fn response_status(r: &Response) -> i32 {
+    return r.status
+}
+
+/// Add a header line. Returns `false`, adding nothing, when it could corrupt
+/// the message: `name` is not a token (RFC 9110 5.6.2); `value` holds a byte
+/// other than HTAB, SP, visible ASCII and 0x80-0xFF (so no CR, LF or NUL can
+/// be injected); or `name` is `Content-Length`, `Transfer-Encoding` or
+/// `Connection`, which the writer sets itself (see `set_close`). Calling it
+/// twice with one name adds two lines.
+pub fn add_header(r: &mut Response, name: &str, value: &[u8]) -> bool {
+    let key = std::bytes_from_str(name)
+    if !is_token(&key) || !is_field_value(value) {
+        return false
+    }
+    if eq_nocase(&key, "content-length") || eq_nocase(&key, "transfer-encoding") || eq_nocase(&key, "connection") {
+        return false
+    }
+    std::append_bytes(&mut r.lines, &key)
+    std::append_str(&mut r.lines, ": ")
+    std::append_byte_slice(&mut r.lines, value)
+    std::append_str(&mut r.lines, "\r\n")
+    return true
+}
+
+/// `add_header` with the value given as text.
+pub fn add_header_str(r: &mut Response, name: &str, value: &str) -> bool {
+    let v = std::bytes_from_str(value)
+    return add_header(r, name, &v)
+}
+
+/// Ask for the connection to be closed after this response: it is sent with
+/// `Connection: close`.
+pub fn set_close(r: &mut Response) {
+    r.close = true
+}
+
+/// What a response is an answer to, as far as it changes the bytes sent.
+///   - `minor`: the request's minor HTTP version (0 or 1). An HTTP/1.0
+///     client cannot read a chunked body;
+///   - `head`: the request method was `HEAD`: the body is left out;
+///   - `keep_alive`: the connection stays open after the response.
+pub struct ReplyTo {
+    minor: i32,
+    head: bool,
+    keep_alive: bool,
+}
+
+/// The `ReplyTo` for a parsed request: its version, whether it is a `HEAD`,
+/// and whether it allows the connection to persist.
+pub fn reply_to(request: &Message) -> ReplyTo {
+    return ReplyTo { minor: request.minor, head: request.is_head, keep_alive: request.keep_alive }
+}
+
+// Whether a response with this status has a body at all (RFC 9110 6.4.1).
+fn status_has_body(status: i32) -> bool {
+    return status >= 200 && status != 204 && status != 304
+}
+
+// The status line and header lines, without the blank line that ends the
+// head. Returns whether the connection stays open afterwards.
+fn head_lines(out: &mut bytes, r: &Response, to: ReplyTo, length: i64) -> bool {
+    std::append_str(out, "HTTP/1.1 ")
+    std::append_i64_decimal(out, r.status as i64)
+    push(out, ' ')
+    std::append_str(out, &reason_phrase(r.status))
+    std::append_str(out, "\r\n")
+    std::append_bytes(out, &r.lines)
+    var keep = to.keep_alive && !r.close
+    if status_has_body(r.status) {
+        if length >= 0 {
+            std::append_str(out, "Content-Length: ")
+            std::append_i64_decimal(out, length)
+            std::append_str(out, "\r\n")
+        } else if to.minor >= 1 {
+            std::append_str(out, "Transfer-Encoding: chunked\r\n")
+        } else {
+            // HTTP/1.0 has no chunked coding: the body ends when the
+            // connection closes.
+            keep = false
+        }
+    }
+    if !keep {
+        std::append_str(out, "Connection: close\r\n")
+    } else if to.minor == 0 {
+        std::append_str(out, "Connection: keep-alive\r\n")
+    }
+    return keep
+}
+
+/// Append a response head to `out`: the status line, the response's
+/// headers, the framing headers, and the blank line. `length` is the body
+/// length in bytes, or negative when it is not known in advance.
+///   - A known length is sent as `Content-Length`.
+///   - An unknown length is sent as `Transfer-Encoding: chunked` to an
+///     HTTP/1.1 client (send the body with `encode_chunk` and end it with
+///     `encode_last_chunk`). An HTTP/1.0 client gets neither header and
+///     `Connection: close`: the body ends when the connection closes.
+///   - Statuses 1xx, 204 and 304 have no body and get neither header
+///     (RFC 9110 8.6).
+///   - `Connection: close` is added unless `to.keep_alive` holds and
+///     `set_close` was not called; an HTTP/1.0 client that keeps the
+///     connection gets `Connection: keep-alive`.
+/// Returns whether the connection stays open after this response.
+pub fn encode_head(out: &mut bytes, r: &Response, to: ReplyTo, length: i64) -> bool {
+    let keep = head_lines(out, r, to, length)
+    std::append_str(out, "\r\n")
+    return keep
+}
+
+/// Append a complete response to `out`: the head as `encode_head` writes it
+/// for a body of `len(body)` bytes, then the body. The body is left out for
+/// a `HEAD` request (its `Content-Length` is still sent) and for statuses
+/// 1xx, 204 and 304. Returns whether the connection stays open.
+pub fn encode_response(out: &mut bytes, r: &Response, to: ReplyTo, body: &[u8]) -> bool {
+    let keep = encode_head(out, r, to, len(body) as i64)
+    if !to.head && status_has_body(r.status) {
+        std::append_byte_slice(out, body)
+    }
+    return keep
+}
+
+fn append_hex(out: &mut bytes, value: i32) {
+    var shift = 28
+    var started = false
+    while shift >= 0 {
+        let digit = (value >> shift) & 15
+        if digit != 0 || started || shift == 0 {
+            started = true
+            if digit < 10 {
+                push(out, ('0' + digit) as u8)
+            } else {
+                push(out, ('a' + digit - 10) as u8)
+            }
+        }
+        shift = shift - 4
+    }
+}
+
+/// Append `data` to `out` as one chunk of a chunked body: its length in
+/// hex, CRLF, the bytes, CRLF. Empty `data` appends nothing, because a
+/// zero-length chunk would end the body.
+pub fn encode_chunk(out: &mut bytes, data: &[u8]) {
+    if len(data) == 0 {
+        return
+    }
+    append_hex(out, len(data))
+    std::append_str(out, "\r\n")
+    std::append_byte_slice(out, data)
+    std::append_str(out, "\r\n")
+}
+
+/// Append the end of a chunked body to `out`: the zero-length chunk and an
+/// empty trailer section.
+pub fn encode_last_chunk(out: &mut bytes) {
+    std::append_str(out, "0\r\n\r\n")
+}
+
+fn day_name(day: i64) -> str {
+    if day == 0 {
+        return "Sun"
+    }
+    if day == 1 {
+        return "Mon"
+    }
+    if day == 2 {
+        return "Tue"
+    }
+    if day == 3 {
+        return "Wed"
+    }
+    if day == 4 {
+        return "Thu"
+    }
+    if day == 5 {
+        return "Fri"
+    }
+    return "Sat"
+}
+
+fn month_name(month: i64) -> str {
+    if month == 1 {
+        return "Jan"
+    }
+    if month == 2 {
+        return "Feb"
+    }
+    if month == 3 {
+        return "Mar"
+    }
+    if month == 4 {
+        return "Apr"
+    }
+    if month == 5 {
+        return "May"
+    }
+    if month == 6 {
+        return "Jun"
+    }
+    if month == 7 {
+        return "Jul"
+    }
+    if month == 8 {
+        return "Aug"
+    }
+    if month == 9 {
+        return "Sep"
+    }
+    if month == 10 {
+        return "Oct"
+    }
+    if month == 11 {
+        return "Nov"
+    }
+    return "Dec"
+}
+
+fn append_padded(out: &mut bytes, value: i64, width: i32) {
+    var digits: bytes = seq_new()
+    std::append_i64_decimal(&mut digits, value)
+    for k in len(digits)..width {
+        push(out, '0')
+    }
+    std::append_bytes(out, &digits)
+}
+
+/// Append the HTTP date (RFC 9110 5.6.7) for a time in seconds since
+/// 1970-01-01 00:00:00 UTC, such as `Sun, 06 Nov 1994 08:49:37 GMT`.
+/// Returns `false`, appending nothing, for a time before 1970 or after the
+/// year 9999. Cave has no wall clock: the program must get the time from
+/// outside (an argument, a file) and pass it to `set_date`.
+pub fn format_http_date(unix_seconds: i64, out: &mut bytes) -> bool {
+    if unix_seconds < 0 || unix_seconds > 253402300799 {
+        return false
+    }
+    let days = unix_seconds / 86400
+    let secs = unix_seconds % 86400
+    // Days to a civil date (the proleptic Gregorian calendar).
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    var month = mp + 3
+    if mp >= 10 {
+        month = mp - 9
+    }
+    var year = yoe + era * 400
+    if month <= 2 {
+        year = year + 1
+    }
+    std::append_str(out, &day_name((days + 4) % 7))
+    std::append_str(out, ", ")
+    append_padded(out, day, 2)
+    push(out, ' ')
+    std::append_str(out, &month_name(month))
+    push(out, ' ')
+    append_padded(out, year, 4)
+    push(out, ' ')
+    append_padded(out, secs / 3600, 2)
+    push(out, ':')
+    append_padded(out, (secs % 3600) / 60, 2)
+    push(out, ':')
+    append_padded(out, secs % 60, 2)
+    std::append_str(out, " GMT")
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+
+fn seg_static() -> i32 { return 0 }
+fn seg_param() -> i32 { return 1 }
+fn seg_wildcard() -> i32 { return 2 }
+
+// One node of the route tree: a path segment under its parent.
+struct Node {
+    kind: i32,
+    name: bytes,
+    child: i32,
+    sibling: i32,
+    route: i32,
+}
+
+// One registered route. `next` chains the routes that end at the same node.
+struct RouteEntry {
+    method: bytes,
+    names: [bytes],
+    next: i32,
+}
+
+/// A table of routes: method and path patterns, each with an integer id.
+/// Create it with `router_new`, fill it with `add_route` and ask it with
+/// `route_match`. The fields are internal.
+pub struct Router {
+    nodes: [Node],
+    routes: [RouteEntry],
+    lenient: bool,
+}
+
+/// The parameters a route captured: see `param`. The fields are internal.
+pub struct Params {
+    names: [bytes],
+    values: [bytes],
+}
+
+/// What `route_match` found.
+///   - `Found(id)`: the route with this id (what `add_route` returned);
+///   - `MethodNotAllowed`: the path matches a route, but not for this
+///     method: answer 405 with `allowed_methods` as `Allow`;
+///   - `NotFound`: no route matches the path: answer 404.
+pub enum Routed {
+    Found(i32),
+    MethodNotAllowed,
+    NotFound,
+}
+
+/// An empty router. With `lenient_slash`, one trailing slash is ignored in
+/// patterns and in paths, so `/users` and `/users/` are the same route;
+/// without it they are different.
+pub fn router_new(lenient_slash: bool) -> Router {
+    var nodes: [Node] = seq_new()
+    push(nodes, Node { kind: seg_static(), name: seq_new(), child: -1, sibling: -1, route: -1 })
+    return Router { nodes: nodes, routes: seq_new(), lenient: lenient_slash }
+}
+
+/// An empty parameter set, to pass to `route_match`.
+pub fn params_new() -> Params {
+    return Params { names: seq_new(), values: seq_new() }
+}
+
+// Split a path into segments. `/` has none; `/a/b` has two; `/a/` has `a` and
+// an empty one, which `lenient` drops. With `decode`, each segment is
+// percent-decoded, and a malformed escape gives `false`.
+fn split_segments(path: &[u8], lenient: bool, decode: bool, segs: &mut [bytes]) -> bool {
+    let n = len(path)
+    if n == 0 || path[0] != '/' {
+        return false
+    }
+    var i = 1
+    while i <= n {
+        var j = i
+        while j < n && path[j] != '/' {
+            j = j + 1
+        }
+        let last = j == n
+        if last && j == i && (lenient || n == 1) {
+            return true
+        }
+        var seg: bytes = seq_new()
+        if decode {
+            if !percent_decode(path[i:j], &mut seg) {
+                return false
+            }
+        } else {
+            std::append_byte_slice(&mut seg, path[i:j])
+        }
+        push(segs, seg)
+        i = j + 1
+    }
+    return true
+}
+
+fn is_param_name(s: &[u8]) -> bool {
+    if len(s) == 0 {
+        return false
+    }
+    for c in s {
+        if !is_alpha(c) && !is_digit(c) && c != '_' {
+            return false
+        }
+    }
+    return true
+}
+
+fn segment_kind(seg: &[u8]) -> i32 {
+    if len(seg) > 0 && seg[0] == ':' {
+        return seg_param()
+    }
+    if len(seg) > 0 && seg[0] == '*' {
+        return seg_wildcard()
+    }
+    return seg_static()
+}
+
+// The child of `node` for a pattern segment, or -1.
+fn find_child(r: &Router, node: i32, kind: i32, name: &[u8]) -> i32 {
+    var c = r.nodes[node].child
+    while c >= 0 {
+        let nd = &r.nodes[c]
+        if nd.kind == kind && (kind != seg_static() || std::bytes_eq(&nd.name, name)) {
+            return c
+        }
+        c = nd.sibling
+    }
+    return -1
+}
+
+// The wildcard child of `node`, or -1.
+fn wildcard_child(r: &Router, node: i32) -> i32 {
+    var c = r.nodes[node].child
+    while c >= 0 {
+        if r.nodes[c].kind == seg_wildcard() {
+            return c
+        }
+        c = r.nodes[c].sibling
+    }
+    return -1
+}
+
+/// Register a route and return its id: 0 for the first, then 1, 2, ...
+/// `spec` is a method, one space and a path pattern, as in
+/// `"GET /users/:id/files/*path"`.
+///   - The method is a token, matched exactly; `*` matches every method.
+///     A `GET` route also answers `HEAD` unless a `HEAD` route exists.
+///   - A segment `:name` matches any one non-empty segment and captures it.
+///   - A final segment `*name` matches the rest of the path, slashes
+///     included, and captures it. It needs at least one more segment, which
+///     may be empty (`/files/` but not `/files`), unless the router ignores
+///     trailing slashes.
+///   - Any other segment matches itself, compared after percent-decoding
+///     the request path. A literal segment cannot begin with `:` or `*`.
+/// Where several routes match a path, a literal segment is preferred to a
+/// parameter and a parameter to a wildcard, segment by segment from the
+/// left. Returns -1, registering nothing, for a malformed `spec`, or when
+/// the same method and pattern shape is already registered (`/a/:x` and
+/// `/a/:y` have one shape).
+pub fn add_route(r: &mut Router, spec: &str) -> i32 {
+    let s = std::bytes_from_str(spec)
+    let sp = find_byte(&s, ' ', 0)
+    if sp < 1 || !is_token(s[0:sp]) {
+        return -1
+    }
+    let path = s[sp + 1:len(s)]
+    for c in path {
+        if c <= 32 || c == 127 || c == '?' || c == '#' {
+            return -1
+        }
+    }
+    var segs: [bytes] = seq_new()
+    if !split_segments(path, r.lenient, false, &mut segs) {
+        return -1
+    }
+    var names: [bytes] = seq_new()
+    for i in 0..len(segs) {
+        let seg = &segs[i]
+        let kind = segment_kind(seg)
+        if kind != seg_static() {
+            if !is_param_name(seg[1:len(seg)]) || (kind == seg_wildcard() && i + 1 != len(segs)) {
+                return -1
+            }
+            push(names, std::clone_bytes(seg[1:len(seg)]))
+        }
+    }
+    var node = 0
+    for i in 0..len(segs) {
+        let kind = segment_kind(&segs[i])
+        var next = find_child(r, node, kind, &segs[i])
+        if next < 0 {
+            var name: bytes = seq_new()
+            if kind == seg_static() {
+                std::append_bytes(&mut name, &segs[i])
+            }
+            next = len(r.nodes)
+            let first = r.nodes[node].child
+            push(r.nodes, Node { kind: kind, name: name, child: -1, sibling: first, route: -1 })
+            r.nodes[node].child = next
+        }
+        node = next
+    }
+    var e = r.nodes[node].route
+    while e >= 0 {
+        let entry = &r.routes[e]
+        if std::bytes_eq(&entry.method, s[0:sp]) {
+            return -1
+        }
+        e = entry.next
+    }
+    let id = len(r.routes)
+    let chain = r.nodes[node].route
+    push(r.routes, RouteEntry { method: std::clone_bytes(s[0:sp]), names: names, next: chain })
+    r.nodes[node].route = id
+    return id
+}
+
+// The route at `node` for `method`: an exact method first, then `GET` for
+// `HEAD`, then `*`. -1 when there is none.
+fn route_at(r: &Router, node: i32, method: &[u8]) -> i32 {
+    var any = -1
+    var get = -1
+    var e = r.nodes[node].route
+    while e >= 0 {
+        let entry = &r.routes[e]
+        if std::bytes_eq(&entry.method, method) {
+            return e
+        }
+        if std::bytes_eq_str(&entry.method, "*") {
+            any = e
+        } else if std::bytes_eq_str(&entry.method, "GET") {
+            get = e
+        }
+        e = entry.next
+    }
+    if get >= 0 && std::bytes_eq_str(method, "HEAD") {
+        return get
+    }
+    return any
+}
+
+// Find the best route for segments `at..` below `node`, pushing captures.
+// Each node is visited at most once, so the cost is bounded by the size of
+// the tree.
+fn walk(r: &Router, node: i32, segs: &[bytes], at: i32, method: &[u8], caps: &mut [bytes]) -> i32 {
+    if at == len(segs) {
+        let id = route_at(r, node, method)
+        if id >= 0 {
+            return id
+        }
+        if r.lenient {
+            let w = wildcard_child(r, node)
+            if w >= 0 {
+                let wid = route_at(r, w, method)
+                if wid >= 0 {
+                    let empty: bytes = seq_new()
+                    push(caps, empty)
+                    return wid
+                }
+            }
+        }
+        return -1
+    }
+    var param = -1
+    var wild = -1
+    var c = r.nodes[node].child
+    while c >= 0 {
+        let kind = r.nodes[c].kind
+        if kind == seg_param() {
+            param = c
+        } else if kind == seg_wildcard() {
+            wild = c
+        } else {
+            var same = false
+            {
+                let nd = &r.nodes[c]
+                same = std::bytes_eq(&nd.name, &segs[at])
+            }
+            if same {
+                let id = walk(r, c, segs, at + 1, method, caps)
+                if id >= 0 {
+                    return id
+                }
+            }
+        }
+        c = r.nodes[c].sibling
+    }
+    if param >= 0 {
+        let seg = &segs[at]
+        if len(seg) > 0 {
+            push(caps, std::clone_bytes(seg))
+            let id = walk(r, param, segs, at + 1, method, caps)
+            if id >= 0 {
+                return id
+            }
+            let dropped = pop(caps)
+        }
+    }
+    if wild >= 0 {
+        let id = route_at(r, wild, method)
+        if id >= 0 {
+            var rest: bytes = seq_new()
+            for k in at..len(segs) {
+                if k > at {
+                    push(rest, '/')
+                }
+                std::append_bytes(&mut rest, &segs[k])
+            }
+            push(caps, rest)
+            return id
+        }
+    }
+    return -1
+}
+
+// Add the ids of the routes that end at `node`.
+fn add_routes(r: &Router, node: i32, ids: &mut [i32]) {
+    var e = r.nodes[node].route
+    while e >= 0 {
+        push(ids, e)
+        e = r.routes[e].next
+    }
+}
+
+// Collect the ids of every route that matches segments `at..` below `node`,
+// whatever its method.
+fn collect(r: &Router, node: i32, segs: &[bytes], at: i32, ids: &mut [i32]) {
+    if at == len(segs) {
+        add_routes(r, node, ids)
+        if r.lenient {
+            let w = wildcard_child(r, node)
+            if w >= 0 {
+                add_routes(r, w, ids)
+            }
+        }
+        return
+    }
+    var c = r.nodes[node].child
+    while c >= 0 {
+        let kind = r.nodes[c].kind
+        if kind == seg_wildcard() {
+            add_routes(r, c, ids)
+        } else if kind == seg_param() {
+            let seg = &segs[at]
+            if len(seg) > 0 {
+                collect(r, c, segs, at + 1, ids)
+            }
+        } else {
+            var same = false
+            {
+                let nd = &r.nodes[c]
+                same = std::bytes_eq(&nd.name, &segs[at])
+            }
+            if same {
+                collect(r, c, segs, at + 1, ids)
+            }
+        }
+        c = r.nodes[c].sibling
+    }
+}
+
+/// Find the route for a request. `method` is the request method and `path`
+/// the path of the request target, still percent-encoded (`msg_path`, or
+/// `path` for a server connection). `params` is emptied, then filled with
+/// what the route's `:name` and `*name` segments captured, percent-decoded.
+/// A path that does not begin with `/` or has a malformed escape is
+/// `NotFound`. Dot segments (`.` and `..`) are not interpreted: they are
+/// ordinary segments. The cost is bounded by the size of the route table
+/// plus the length of the path.
+pub fn route_match(r: &Router, method: &[u8], path: &[u8], params: &mut Params) -> Routed {
+    params.names = seq_new()
+    params.values = seq_new()
+    var segs: [bytes] = seq_new()
+    if !split_segments(path, r.lenient, true, &mut segs) {
+        return Routed::NotFound
+    }
+    var caps: [bytes] = seq_new()
+    let id = walk(r, 0, &segs, 0, method, &mut caps)
+    if id >= 0 {
+        let entry = &r.routes[id]
+        for i in 0..len(entry.names) {
+            push(params.names, std::clone_bytes(&entry.names[i]))
+        }
+        params.values = caps
+        return Routed::Found(id)
+    }
+    var others: [i32] = seq_new()
+    collect(r, 0, &segs, 0, &mut others)
+    if len(others) > 0 {
+        return Routed::MethodNotAllowed
+    }
+    return Routed::NotFound
+}
+
+/// Append the methods the routes matching `path` accept, as an `Allow`
+/// header value such as `GET, HEAD, POST`, in order of registration.
+/// `HEAD` is added when `GET` is there. Appends nothing when no route
+/// matches the path.
+pub fn allowed_methods(r: &Router, path: &[u8], out: &mut bytes) {
+    var segs: [bytes] = seq_new()
+    if !split_segments(path, r.lenient, true, &mut segs) {
+        return
+    }
+    var ids: [i32] = seq_new()
+    collect(r, 0, &segs, 0, &mut ids)
+    std::sort_i32(&mut ids)
+    var has_get = false
+    var has_head = false
+    var listed: [i32] = seq_new()
+    for id in ids {
+        let entry = &r.routes[id]
+        var known = std::bytes_eq_str(&entry.method, "*")
+        for other in listed {
+            let seen = &r.routes[other]
+            if std::bytes_eq(&seen.method, &entry.method) {
+                known = true
+            }
+        }
+        if !known {
+            if len(listed) > 0 {
+                std::append_str(out, ", ")
+            }
+            std::append_bytes(out, &entry.method)
+            push(listed, id)
+            if std::bytes_eq_str(&entry.method, "GET") {
+                has_get = true
+            } else if std::bytes_eq_str(&entry.method, "HEAD") {
+                has_head = true
+            }
+        }
+    }
+    if has_get && !has_head {
+        std::append_str(out, ", HEAD")
+    }
+}
+
+/// Append the value captured for the parameter `name` to `out`. Returns
+/// `false` when the matched route has no parameter of that name.
+pub fn param(p: &Params, name: &str, out: &mut bytes) -> bool {
+    for i in 0..len(p.names) {
+        if std::bytes_eq_str(&p.names[i], name) {
+            std::append_bytes(out, &p.values[i])
+            return true
+        }
+    }
+    return false
+}
+
+/// How many parameters the matched route captured.
+pub fn param_count(p: &Params) -> i32 {
+    return len(p.names)
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+/// Settings of a `Server`. Start from `default_config` and change fields.
+/// A timeout of 0 or less is switched off.
+///   - `limits`: the parser limits for each request, including `max_body`;
+///   - `header_timeout_ms`: from a connection's accept, or from the first
+///     byte of a later request, to the end of the request head. A client
+///     that sends its head slowly, or never, gets 408 and is closed;
+///   - `request_timeout_ms`: from the first byte of a request to the end of
+///     its body;
+///   - `idle_timeout_ms`: how long a kept-alive connection may wait for its
+///     next request before it is closed;
+///   - `write_timeout_ms`: how long queued output may sit without the peer
+///     taking a byte before the connection is dropped. The check is made by
+///     a timer that is rarely re-armed, so the drop can come up to one more
+///     timeout late;
+///   - `linger_ms`: after the last response of a connection is flushed, how
+///     long to wait for the peer to close before closing (so that a request
+///     still on its way in does not reset the connection under the
+///     response). `listen` gives it to `basalt::set_linger`, which applies
+///     to every stream of the runtime;
+///   - `max_connections`: more connections than this wait in the kernel's
+///     backlog. `listen` gives it to `basalt::set_max_streams`, which
+///     counts every stream of the runtime. 0 means no cap;
+///   - `max_requests`: requests served on one connection before it is
+///     closed. 0 means no cap;
+///   - `backlog`: the listen backlog.
+pub struct Config {
+    limits: Limits,
+    header_timeout_ms: i64,
+    request_timeout_ms: i64,
+    idle_timeout_ms: i64,
+    write_timeout_ms: i64,
+    linger_ms: i64,
+    max_connections: i32,
+    max_requests: i32,
+    backlog: i32,
+}
+
+/// The default settings: `default_limits`, a header timeout of 10 s, a
+/// request timeout of 60 s, an idle timeout of 60 s, a write timeout of
+/// 30 s, a linger of 1 s, no connection or request cap, a backlog of 1024.
+pub fn default_config() -> Config {
+    return Config {
+        limits: default_limits(),
+        header_timeout_ms: 10000,
+        request_timeout_ms: 60000,
+        idle_timeout_ms: 60000,
+        write_timeout_ms: 30000,
+        linger_ms: 1000,
+        max_connections: 0,
+        max_requests: 0,
+        backlog: 1024,
+    }
+}
+
+/// What `next` returns. A connection id is an `i64` that is never reused.
+///   - `Request(conn)`: a complete request (head and body) is ready on
+///     `conn`. Read it with `method`, `path`, `header`, `body` and the
+///     rest, and answer it, now or later, with `respond` or
+///     `begin_response`;
+///   - `Drained(conn)`: the output of a response being streamed with
+///     `write_chunk` has all been sent: write more;
+///   - `Closed(conn)`: the connection is gone and its id is dead. Delivered
+///     once for every connection, whatever closed it. Give up any work in
+///     progress for it;
+///   - `Stopped`: `drain` was called and the last connection has closed.
+///     Delivered once;
+///   - `Done`: the runtime has nothing left to wait for (`basalt::next`
+///     returned `Done`). Leave the loop;
+///   - `Other(event)`: a Basalt event that is not the server's: a timer,
+///     wake, watch or stream of the program's own. Handle it as if it came
+///     from `basalt::next`.
+pub enum Step {
+    Request(i64),
+    Drained(i64),
+    Closed(i64),
+    Stopped,
+    Done,
+    Other(Event),
+}
+
+/// Counters of a server since it was created (see `server_stats`).
+///   - `accepted`: connections accepted;
+///   - `requests`: complete requests handed to the program;
+///   - `rejected`: requests answered by the server itself with an error
+///     status (400, 408, 413, 414, 417, 431, 501, 505);
+///   - `timed_out`: connections closed by a header, request or write timeout;
+///   - `open`: connections open now.
+pub struct ServerStats {
+    accepted: i64,
+    requests: i64,
+    rejected: i64,
+    timed_out: i64,
+    open: i32,
+}
+
+fn cs_free() -> i32 { return 0 }
+fn cs_reading() -> i32 { return 1 }
+fn cs_handling() -> i32 { return 2 }
+fn cs_streaming() -> i32 { return 3 }
+fn cs_closing() -> i32 { return 4 }
+
+// One connection. Its slot index is the low bits of its id.
+struct Conn {
+    id: i64,
+    stream: i64,
+    state: i32,
+    msg: Message,
+    // Input taken from the stream and not yet parsed: no element, or one,
+    // read from `in_pos`.
+    inbuf: [bytes],
+    in_pos: i32,
+    // The deadline timer. It may be armed earlier than `deadline`.
+    timer: i64,
+    timer_at: i64,
+    deadline: i64,
+    started_at: i64,
+    in_body: bool,
+    sent_continue: bool,
+    peer_eof: bool,
+    requests: i32,
+    keep: bool,
+    // The response in progress or last sent.
+    chunked: bool,
+    mute: bool,
+    left: i64,
+    status: i32,
+    sent: i64,
+    file_fd: i32,
+    last_out: i64,
+    last_out_at: i64,
+    next_free: i32,
+}
+
+/// An HTTP server: its connections and settings. Create it with
+/// `new_server`, open a port with `listen`, and drive it with `next`. The
+/// fields are internal.
+pub struct Server {
+    config: Config,
+    slots: [Conn],
+    free: i32,
+    live: i32,
+    serial: i64,
+    listeners: [i64],
+    ready: [i64],
+    ready_at: i32,
+    burst: i32,
+    draining: bool,
+    drain_timer: i64,
+    stopped_sent: bool,
+    date: bytes,
+    file_buf: bytes,
+    accepted: i64,
+    requests: i64,
+    rejected: i64,
+    timed_out: i64,
+}
+
+fn id_bits() -> i64 { return 22 }
+fn id_mask() -> i64 { return 4194303 }
+
+/// A server with no listener yet.
+pub fn new_server(config: Config) -> Server {
+    var cfg = config
+    cfg.limits = clean_limits(config.limits)
+    if cfg.backlog < 1 {
+        cfg.backlog = 1
+    }
+    return Server {
+        config: cfg,
+        slots: seq_new(),
+        free: -1,
+        live: 0,
+        serial: 0,
+        listeners: seq_new(),
+        ready: seq_new(),
+        ready_at: 0,
+        burst: 0,
+        draining: false,
+        drain_timer: 0,
+        stopped_sent: false,
+        date: seq_new(),
+        file_buf: seq_new(),
+        accepted: 0,
+        requests: 0,
+        rejected: 0,
+        timed_out: 0,
+    }
+}
+
+fn prepare(server: &Server, rt: &mut Runtime) {
+    basalt::set_linger(rt, server.config.linger_ms)
+    if server.config.max_connections > 0 {
+        basalt::set_max_streams(rt, server.config.max_connections)
+    }
+}
+
+/// Listen for HTTP connections on the IPv4 `address` (`"0.0.0.0"` is every
+/// interface) and `port` (0 lets the system choose: ask
+/// `basalt::listener_port`). Returns the Basalt listener handle. A server
+/// may listen on several ports. This sets the runtime's linger time and
+/// stream cap from the server's `Config`.
+pub fn listen(server: &mut Server, rt: &mut Runtime, address: &str, port: i32) -> Result<i64, Error> {
+    let l = basalt::listen(rt, address, port, server.config.backlog, 0)?
+    prepare(server, rt)
+    push(server.listeners, l)
+    return Result::Ok(l)
+}
+
+/// `listen` on 127.0.0.1 only.
+pub fn listen_loopback(server: &mut Server, rt: &mut Runtime, port: i32) -> Result<i64, Error> {
+    let l = basalt::listen_loopback(rt, port, server.config.backlog, 0)?
+    prepare(server, rt)
+    push(server.listeners, l)
+    return Result::Ok(l)
+}
+
+/// Set the value of the `Date` header sent with every response, such as
+/// `Mon, 14 Dec 2026 10:00:00 GMT` (see `format_http_date`). Cave has no
+/// wall clock, so the server cannot produce it: until this is called, and
+/// after it is called with an empty value, no `Date` header is sent.
+/// Returns `false`, changing nothing, for a value that is not valid in a
+/// header.
+pub fn set_date(server: &mut Server, value: &[u8]) -> bool {
+    if !is_field_value(value) {
+        return false
+    }
+    server.date = std::clone_bytes(value)
+    return true
+}
+
+/// A copy of the server's counters.
+pub fn server_stats(server: &Server) -> ServerStats {
+    return ServerStats {
+        accepted: server.accepted,
+        requests: server.requests,
+        rejected: server.rejected,
+        timed_out: server.timed_out,
+        open: server.live,
+    }
+}
+
+/// How many connections are open.
+pub fn connection_count(server: &Server) -> i32 {
+    return server.live
+}
+
+/// A small index for a connection id: unique among the connections open at
+/// one time and reused after a connection closes, so a program can keep its
+/// own per-connection state in a sequence. It is below the largest number
+/// of connections that were ever open together.
+pub fn slot(conn: i64) -> i32 {
+    return (conn & id_mask()) as i32
+}
+
+// The slot of a live connection id, or -1.
+fn lookup(server: &Server, conn: i64) -> i32 {
+    if conn <= 0 {
+        return -1
+    }
+    let idx = (conn & id_mask()) as i32
+    if idx >= len(server.slots) || server.slots[idx].id != conn {
+        return -1
+    }
+    return idx
+}
+
+// A time `ms` after `now`; a year away when the timeout is switched off.
+fn after(now: i64, ms: i64) -> i64 {
+    if ms <= 0 {
+        return now + 31536000000
+    }
+    return now + ms
+}
+
+fn new_conn(limits: Limits) -> Conn {
+    return Conn {
+        id: 0,
+        stream: 0,
+        state: cs_free(),
+        msg: request_parser(limits),
+        inbuf: seq_new(),
+        in_pos: 0,
+        timer: 0,
+        timer_at: 0,
+        deadline: 0,
+        started_at: 0,
+        in_body: false,
+        sent_continue: false,
+        peer_eof: false,
+        requests: 0,
+        keep: false,
+        chunked: false,
+        mute: false,
+        left: -1,
+        status: 0,
+        sent: 0,
+        file_fd: -1,
+        last_out: 0,
+        last_out_at: 0,
+        next_free: -1,
+    }
+}
+
+fn is_listener(server: &Server, listener: i64) -> bool {
+    for l in &server.listeners {
+        if *l == listener {
+            return true
+        }
+    }
+    return false
+}
+
+fn on_accept(server: &mut Server, rt: &mut Runtime, stream: i64) {
+    var idx = server.free
+    if idx >= 0 {
+        server.free = server.slots[idx].next_free
+    } else {
+        idx = len(server.slots)
+        if server.draining || (idx as i64) > id_mask() {
+            let a = basalt::stream_abort(rt, stream)
+            return
+        }
+        push(server.slots, new_conn(server.config.limits))
+    }
+    server.serial = server.serial + 1
+    let id = (server.serial << id_bits()) | (idx as i64)
+    let now = basalt::now()
+    let deadline = after(now, server.config.header_timeout_ms)
+    {
+        let c = &mut server.slots[idx]
+        c.id = id
+        c.stream = stream
+        c.state = cs_reading()
+        c.deadline = deadline
+        c.timer_at = deadline
+        c.timer = basalt::sleep(rt, deadline - now, id)
+        c.last_out_at = now
+    }
+    let t = basalt::stream_set_token(rt, stream, id)
+    let l = basalt::stream_set_read_limit(rt, stream, 65536)
+    server.live = server.live + 1
+    server.accepted = server.accepted + 1
+}
+
+// Move a connection's deadline. The timer is only touched when it would
+// otherwise fire too late: one that fires early re-arms itself.
+fn set_deadline(server: &mut Server, rt: &mut Runtime, idx: i32, at: i64, now: i64) {
+    let c = &mut server.slots[idx]
+    c.deadline = at
+    if c.timer == 0 {
+        c.timer = basalt::sleep(rt, at - now, c.id)
+        c.timer_at = at
+    } else if at < c.timer_at {
+        let r = basalt::timer_reset(rt, c.timer, at - now)
+        c.timer_at = at
+    }
+}
+
+// Queue output on a connection, noting when a backlog starts.
+fn send(server: &mut Server, rt: &mut Runtime, idx: i32, data: &[u8]) -> bool {
+    let c = &mut server.slots[idx]
+    let before = basalt::stream_pending(rt, c.stream)
+    let ok = basalt::stream_write(rt, c.stream, data)
+    if before == 0 && basalt::stream_pending(rt, c.stream) > 0 {
+        c.last_out = basalt::stream_bytes_out(rt, c.stream)
+        c.last_out_at = basalt::now()
+    }
+    return ok
+}
+
+// Close a connection gracefully: flush, linger, then `Closed` follows.
+fn close_conn(server: &mut Server, rt: &mut Runtime, idx: i32) {
+    let write_timeout = server.config.write_timeout_ms
+    let c = &mut server.slots[idx]
+    if c.state == cs_closing() || c.state == cs_free() {
+        return
+    }
+    c.state = cs_closing()
+    if c.timer != 0 {
+        let x = basalt::timer_cancel(rt, c.timer)
+        c.timer = 0
+    }
+    if c.file_fd >= 0 {
+        fs::close_fd(c.file_fd)
+        c.file_fd = -1
+    }
+    // A peer that never reads must not hold a closing stream for ever.
+    let t = basalt::stream_set_idle_timeout(rt, c.stream, write_timeout)
+    let s = basalt::stream_close(rt, c.stream)
+}
+
+// Drop a connection at once.
+fn abort_conn(server: &mut Server, rt: &mut Runtime, idx: i32) {
+    let c = &mut server.slots[idx]
+    if c.state == cs_free() {
+        return
+    }
+    c.state = cs_closing()
+    if c.timer != 0 {
+        let x = basalt::timer_cancel(rt, c.timer)
+        c.timer = 0
+    }
+    if c.file_fd >= 0 {
+        fs::close_fd(c.file_fd)
+        c.file_fd = -1
+    }
+    let a = basalt::stream_abort(rt, c.stream)
+}
+
+// The stream is gone: give the slot back. Called once, on `Closed`.
+fn release(server: &mut Server, rt: &mut Runtime, idx: i32) {
+    let limits = server.config.limits
+    let free = server.free
+    {
+        let c = &mut server.slots[idx]
+        if c.timer != 0 {
+            let x = basalt::timer_cancel(rt, c.timer)
+        }
+        if c.file_fd >= 0 {
+            fs::close_fd(c.file_fd)
+        }
+    }
+    server.slots[idx] = new_conn(limits)
+    server.slots[idx].next_free = free
+    server.free = idx
+    server.live = server.live - 1
+}
+
+// The reply context of the request being handled on a connection.
+fn reply_context(server: &Server, idx: i32) -> ReplyTo {
+    let c = &server.slots[idx]
+    return ReplyTo { minor: c.msg.minor, head: c.msg.is_head, keep_alive: c.keep && !server.draining }
+}
+
+// A response head with the server's `Date`. Returns whether the connection
+// stays open.
+fn write_head(server: &Server, out: &mut bytes, r: &Response, to: ReplyTo, length: i64) -> bool {
+    let keep = head_lines(out, r, to, length)
+    if len(server.date) > 0 {
+        std::append_str(out, "Date: ")
+        std::append_bytes(out, &server.date)
+        std::append_str(out, "\r\n")
+    }
+    std::append_str(out, "\r\n")
+    return keep
+}
+
+// A response is complete: wait for the next request, or close.
+fn finish_exchange(server: &mut Server, rt: &mut Runtime, idx: i32, keep: bool) {
+    if !keep {
+        close_conn(server, rt, idx)
+        return
+    }
+    var requeue = false
+    var stream: i64 = 0
+    var id: i64 = 0
+    {
+        let c = &mut server.slots[idx]
+        c.state = cs_reading()
+        requeue = len(c.inbuf) > 0 || c.peer_eof
+        stream = c.stream
+        id = c.id
+    }
+    let now = basalt::now()
+    let idle_until = after(now, server.config.idle_timeout_ms)
+    set_deadline(server, rt, idx, idle_until, now)
+    if requeue || basalt::stream_buffered(rt, stream) > 0 {
+        push(server.ready, id)
+    }
+}
+
+// Answer a request the program never saw with an error status, and close.
+fn reject(server: &mut Server, rt: &mut Runtime, idx: i32, status: i32) {
+    var r = response(status)
+    let h = add_header_str(&mut r, "Content-Type", "text/plain; charset=utf-8")
+    var page: bytes = seq_new()
+    error_page(status, &mut page)
+    var out: bytes = seq_new()
+    let keep = write_head(server, &mut out, &r, ReplyTo { minor: 1, head: false, keep_alive: false }, len(page) as i64)
+    std::append_bytes(&mut out, &page)
+    let ok = send(server, rt, idx, &out)
+    server.slots[idx].status = status
+    server.slots[idx].sent = len(page) as i64
+    server.rejected = server.rejected + 1
+    close_conn(server, rt, idx)
+}
+
+fn error_page(status: i32, out: &mut bytes) {
+    std::append_i64_decimal(out, status as i64)
+    push(out, ' ')
+    std::append_str(out, &reason_phrase(status))
+    push(out, '\n')
+}
+
+// Parse what a reading connection has received. Returns `true` when a
+// complete request is ready for the program.
+fn advance(server: &mut Server, rt: &mut Runtime, idx: i32) -> bool {
+    var buf: bytes = seq_new()
+    var pos = 0
+    var stream: i64 = 0
+    {
+        let c = &mut server.slots[idx]
+        if c.state != cs_reading() {
+            return false
+        }
+        stream = c.stream
+        match phase(&c.msg) {
+            Complete => {
+                // The request answered last: make room for the next.
+                reset(&mut c.msg)
+                c.started_at = 0
+                c.in_body = false
+                c.sent_continue = false
+            }
+            _ => { }
+        }
+        match pop(c.inbuf) {
+            Some(b) => {
+                buf = b
+                pos = c.in_pos
+            }
+            None => { }
+        }
+    }
+    var outcome = 0
+    var error = ParseError::Truncated
+    while outcome == 0 {
+        if pos >= len(buf) {
+            buf = seq_new()
+            pos = 0
+            if basalt::stream_take(rt, stream, &mut buf) == 0 {
+                break
+            }
+        }
+        let c = &mut server.slots[idx]
+        pos = pos + feed(&mut c.msg, buf[pos:len(buf)])
+        match phase(&c.msg) {
+            Complete => { outcome = 1 }
+            Failed(e) => {
+                outcome = 2
+                error = e
+            }
+            _ => { }
+        }
+    }
+    if outcome == 1 {
+        let max_requests = server.config.max_requests
+        {
+            let c = &mut server.slots[idx]
+            if pos < len(buf) {
+                push(c.inbuf, buf)
+                c.in_pos = pos
+            }
+            c.state = cs_handling()
+            c.requests += 1
+            c.keep = msg_keep_alive(&c.msg) && (max_requests <= 0 || c.requests < max_requests)
+            c.status = 0
+            c.sent = 0
+        }
+        server.requests = server.requests + 1
+        return true
+    }
+    if outcome == 2 {
+        reject(server, rt, idx, error_status(error))
+        return false
+    }
+    // More input is needed.
+    let header_timeout = server.config.header_timeout_ms
+    let request_timeout = server.config.request_timeout_ms
+    var now: i64 = 0
+    var deadline: i64 = 0
+    var eof = false
+    var say_continue = false
+    {
+        let c = &mut server.slots[idx]
+        eof = c.peer_eof
+        if msg_started(&c.msg) && c.started_at == 0 {
+            now = basalt::now()
+            c.started_at = now
+            deadline = after(now, header_timeout)
+        }
+        match phase(&c.msg) {
+            Body => {
+                if !c.in_body {
+                    c.in_body = true
+                    now = basalt::now()
+                    deadline = after(c.started_at, request_timeout)
+                    if msg_expects_continue(&c.msg) && !c.sent_continue {
+                        c.sent_continue = true
+                        say_continue = true
+                    }
+                }
+            }
+            _ => { }
+        }
+    }
+    if eof {
+        // The peer has finished sending and no request is complete.
+        close_conn(server, rt, idx)
+        return false
+    }
+    if deadline != 0 {
+        set_deadline(server, rt, idx, deadline, now)
+    }
+    if say_continue {
+        // RFC 9110 10.1.1: tell the client to send the body it is holding.
+        let ok = basalt::stream_write_str(rt, stream, "HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    return false
+}
+
+// A connection's timer fired.
+fn on_timer(server: &mut Server, rt: &mut Runtime, idx: i32) {
+    let now = basalt::now()
+    let write_timeout = server.config.write_timeout_ms
+    var action = 0
+    {
+        let c = &mut server.slots[idx]
+        c.timer = 0
+        if c.state == cs_reading() {
+            if now >= c.deadline {
+                action = 2
+                match phase(&c.msg) {
+                    Complete => { }
+                    _ => {
+                        if msg_started(&c.msg) {
+                            action = 1
+                        }
+                    }
+                }
+            } else {
+                c.timer = basalt::sleep(rt, c.deadline - now, c.id)
+                c.timer_at = c.deadline
+            }
+        } else if c.state == cs_handling() || c.state == cs_streaming() {
+            // While the program works on a request, only watch for a peer
+            // that has stopped taking output.
+            let out = basalt::stream_bytes_out(rt, c.stream)
+            if basalt::stream_pending(rt, c.stream) == 0 || out != c.last_out {
+                c.last_out = out
+                c.last_out_at = now
+            }
+            if write_timeout > 0 && now - c.last_out_at >= write_timeout {
+                action = 3
+            } else {
+                let at = after(c.last_out_at, write_timeout)
+                c.deadline = at
+                c.timer_at = at
+                c.timer = basalt::sleep(rt, at - now, c.id)
+            }
+        }
+    }
+    if action == 1 {
+        server.timed_out = server.timed_out + 1
+        reject(server, rt, idx, 408)
+    } else if action == 2 {
+        close_conn(server, rt, idx)
+    } else if action == 3 {
+        server.timed_out = server.timed_out + 1
+        abort_conn(server, rt, idx)
+    }
+}
+
+// Continue a connection from the ready queue. Returns `true` when a request
+// is ready.
+fn resume(server: &mut Server, rt: &mut Runtime, idx: i32) -> bool {
+    let state = server.slots[idx].state
+    if state == cs_reading() {
+        return advance(server, rt, idx)
+    }
+    if state == cs_streaming() && server.slots[idx].file_fd >= 0 {
+        pump_file(server, rt, idx)
+    }
+    return false
+}
+
+// The slot a stream event belongs to, or -1 when the stream is not ours.
+fn stream_slot(server: &Server, stream: i64, token: i64) -> i32 {
+    let idx = lookup(server, token)
+    if idx < 0 || server.slots[idx].stream != stream {
+        return -1
+    }
+    return idx
+}
+
+/// Wait for the next thing the program must act on and return it: see
+/// `Step`. This calls `basalt::next` and handles the server's own events
+/// itself (accepting, parsing, timeouts, error replies, file bodies), so use
+/// it in place of `basalt::next` as the program's event loop; events that
+/// are not the server's come back as `Step::Other`. Pipelined requests are
+/// delivered one at a time, each after the previous one was answered.
+pub fn next(server: &mut Server, rt: &mut Runtime) -> Step {
+    while true {
+        if server.draining && server.live == 0 && !server.stopped_sent {
+            server.stopped_sent = true
+            if server.drain_timer != 0 {
+                let x = basalt::timer_cancel(rt, server.drain_timer)
+                server.drain_timer = 0
+            }
+            return Step::Stopped
+        }
+        var ev = Event::Quiet
+        if server.ready_at < len(server.ready) {
+            if server.burst < 32 {
+                // A connection with input already buffered.
+                server.burst = server.burst + 1
+                let id = server.ready[server.ready_at]
+                server.ready_at = server.ready_at + 1
+                if server.ready_at == len(server.ready) {
+                    server.ready = seq_new()
+                    server.ready_at = 0
+                }
+                let idx = lookup(server, id)
+                if idx >= 0 {
+                    if resume(server, rt, idx) {
+                        return Step::Request(id)
+                    }
+                }
+                continue
+            }
+            // Let the sockets and timers have a turn.
+            server.burst = 0
+            ev = basalt::poll(rt, 0)
+        } else {
+            server.burst = 0
+            ev = basalt::next(rt)
+        }
+        match ev {
+            Quiet => { }
+            Done => {
+                if server.ready_at >= len(server.ready) || basalt::is_stopped(rt) {
+                    return Step::Done
+                }
+            }
+            Accepted(listener, stream) => {
+                if !is_listener(server, listener) {
+                    return Step::Other(ev)
+                }
+                on_accept(server, rt, stream)
+            }
+            AcceptFailed(listener, errno) => {
+                if !is_listener(server, listener) {
+                    return Step::Other(ev)
+                }
+            }
+            Data(stream, token) => {
+                let idx = stream_slot(server, stream, token)
+                if idx < 0 {
+                    return Step::Other(ev)
+                }
+                if advance(server, rt, idx) {
+                    return Step::Request(token)
+                }
+            }
+            Eof(stream, token) => {
+                let idx = stream_slot(server, stream, token)
+                if idx < 0 {
+                    return Step::Other(ev)
+                }
+                server.slots[idx].peer_eof = true
+                if advance(server, rt, idx) {
+                    return Step::Request(token)
+                }
+            }
+            Drained(stream, token) => {
+                let idx = stream_slot(server, stream, token)
+                if idx < 0 {
+                    return Step::Other(ev)
+                }
+                if server.slots[idx].state == cs_streaming() {
+                    if server.slots[idx].file_fd >= 0 {
+                        pump_file(server, rt, idx)
+                    } else {
+                        return Step::Drained(token)
+                    }
+                }
+            }
+            Closed(stream, token, reason) => {
+                let idx = stream_slot(server, stream, token)
+                if idx < 0 {
+                    return Step::Other(ev)
+                }
+                release(server, rt, idx)
+                return Step::Closed(token)
+            }
+            Timer(timer, token) => {
+                let idx = lookup(server, token)
+                if idx >= 0 && server.slots[idx].timer == timer {
+                    on_timer(server, rt, idx)
+                } else if timer == server.drain_timer && timer != 0 {
+                    // The grace period of `drain` is over.
+                    server.drain_timer = 0
+                    for i in 0..len(server.slots) {
+                        abort_conn(server, rt, i)
+                    }
+                } else {
+                    return Step::Other(ev)
+                }
+            }
+            _ => {
+                return Step::Other(ev)
+            }
+        }
+    }
+    return Step::Done
+}
+
+/// Stop the server gracefully: stop listening, close the connections that
+/// are waiting for a request, and let the others finish. A request being
+/// received or answered completes, its response carries
+/// `Connection: close`, and its connection closes afterwards. After
+/// `grace_ms` milliseconds the connections still open are dropped. When the
+/// last connection has closed, `next` returns `Step::Stopped`. Calling it
+/// again does nothing.
+pub fn drain(server: &mut Server, rt: &mut Runtime, grace_ms: i64) {
+    if server.draining {
+        return
+    }
+    server.draining = true
+    for i in 0..len(server.listeners) {
+        let x = basalt::listener_close(rt, server.listeners[i])
+    }
+    server.listeners = seq_new()
+    for i in 0..len(server.slots) {
+        var idle = false
+        {
+            let c = &server.slots[i]
+            if c.state == cs_reading() && len(c.inbuf) == 0 && basalt::stream_buffered(rt, c.stream) == 0 {
+                match phase(&c.msg) {
+                    Complete => { idle = true }
+                    _ => { idle = !msg_started(&c.msg) }
+                }
+            }
+        }
+        if idle {
+            close_conn(server, rt, i)
+        }
+    }
+    server.drain_timer = basalt::sleep(rt, grace_ms, 0)
+}
+
+/// Whether `drain` has been called.
+pub fn is_draining(server: &Server) -> bool {
+    return server.draining
+}
+
+// ---------------------------------------------------------------------------
+// Reading the request
+// ---------------------------------------------------------------------------
+
+// The slot of a connection whose current request is complete, or -1. The
+// request stays readable after it is answered, until the program calls
+// `next` again.
+fn request_slot(server: &Server, conn: i64) -> i32 {
+    let idx = lookup(server, conn)
+    if idx < 0 || server.slots[idx].msg.state != st_complete() {
+        return -1
+    }
+    return idx
+}
+
+/// Whether `conn` is a connection with a request that has not been answered
+/// yet (no `respond`, or no `end_response`, so far).
+pub fn is_pending(server: &Server, conn: i64) -> bool {
+    let idx = lookup(server, conn)
+    if idx < 0 {
+        return false
+    }
+    let state = server.slots[idx].state
+    return state == cs_handling() || state == cs_streaming()
+}
+
+/// Append the method of the request on `conn` to `out`. Like every request
+/// accessor it appends nothing for a dead id, and it still works after the
+/// request is answered, until the next call of `next`.
+pub fn method(server: &Server, conn: i64, out: &mut bytes) {
+    let idx = request_slot(server, conn)
+    if idx >= 0 {
+        let c = &server.slots[idx]
+        msg_method(&c.msg, out)
+    }
+}
+
+/// Whether the method of the request on `conn` is exactly `name`.
+pub fn method_is(server: &Server, conn: i64, name: &str) -> bool {
+    let idx = request_slot(server, conn)
+    if idx < 0 {
+        return false
+    }
+    let c = &server.slots[idx]
+    return msg_method_is(&c.msg, name)
+}
+
+/// Append the request target as sent (`msg_target`).
+pub fn target(server: &Server, conn: i64, out: &mut bytes) {
+    let idx = request_slot(server, conn)
+    if idx >= 0 {
+        let c = &server.slots[idx]
+        msg_target(&c.msg, out)
+    }
+}
+
+/// Append the path of the request target, still percent-encoded
+/// (`msg_path`).
+pub fn path(server: &Server, conn: i64, out: &mut bytes) {
+    let idx = request_slot(server, conn)
+    if idx >= 0 {
+        let c = &server.slots[idx]
+        msg_path(&c.msg, out)
+    }
+}
+
+/// Append the query string of the request target, still encoded
+/// (`msg_query`).
+pub fn query(server: &Server, conn: i64, out: &mut bytes) {
+    let idx = request_slot(server, conn)
+    if idx >= 0 {
+        let c = &server.slots[idx]
+        msg_query(&c.msg, out)
+    }
+}
+
+/// Append the decoded value of the query parameter `name` to `out` (see
+/// `query_get`). Returns `false` when the query has no such parameter.
+pub fn query_param(server: &Server, conn: i64, name: &str, out: &mut bytes) -> bool {
+    let idx = request_slot(server, conn)
+    if idx < 0 {
+        return false
+    }
+    let c = &server.slots[idx]
+    return query_get(c.msg.text[c.msg.query_at:c.msg.query_end], name, out)
+}
+
+/// Append the value of the request header `name` (case-insensitive) to
+/// `out` and return `true`, or return `false` when there is none
+/// (`msg_header`).
+pub fn header(server: &Server, conn: i64, name: &str, out: &mut bytes) -> bool {
+    let idx = request_slot(server, conn)
+    if idx < 0 {
+        return false
+    }
+    let c = &server.slots[idx]
+    return msg_header(&c.msg, name, out)
+}
+
+/// Append the host the request is for (`msg_host`). Returns `false` when
+/// it names none.
+pub fn host(server: &Server, conn: i64, out: &mut bytes) -> bool {
+    let idx = request_slot(server, conn)
+    if idx < 0 {
+        return false
+    }
+    let c = &server.slots[idx]
+    return msg_host(&c.msg, out)
+}
+
+/// Append the request body, decoded from its transfer coding, to `out`.
+/// Linear in its length.
+pub fn body(server: &Server, conn: i64, out: &mut bytes) {
+    let idx = request_slot(server, conn)
+    if idx >= 0 {
+        let c = &server.slots[idx]
+        std::append_bytes(out, &c.msg.body)
+    }
+}
+
+/// The length of the request body in bytes.
+pub fn body_len(server: &Server, conn: i64) -> i32 {
+    let idx = request_slot(server, conn)
+    if idx < 0 {
+        return 0
+    }
+    let c = &server.slots[idx]
+    return len(c.msg.body)
+}
+
+/// How many requests have been received on the connection, counting the
+/// current one.
+pub fn request_number(server: &Server, conn: i64) -> i32 {
+    let idx = lookup(server, conn)
+    if idx < 0 {
+        return 0
+    }
+    return server.slots[idx].requests
+}
+
+/// Find the route for the request on `conn`: `route_match` with its method
+/// and path. `NotFound` for a dead id.
+pub fn route(server: &Server, conn: i64, r: &Router, params: &mut Params) -> Routed {
+    let idx = request_slot(server, conn)
+    if idx < 0 {
+        return Routed::NotFound
+    }
+    let c = &server.slots[idx]
+    var p: bytes = seq_new()
+    msg_path(&c.msg, &mut p)
+    return route_match(r, c.msg.text[0:c.msg.method_end], &p, params)
+}
+
+// ---------------------------------------------------------------------------
+// Answering
+// ---------------------------------------------------------------------------
+
+/// Answer the request on `conn` with a complete response: `r`'s status and
+/// headers, `Content-Length`, the `Date` given to `set_date`, the
+/// `Connection` header where one is needed, and `body`. The body is left
+/// out for a `HEAD` request and for statuses 204 and 304 (see
+/// `encode_response`). Afterwards the connection waits for its next
+/// request, or closes if the request, `set_close`, the request cap or
+/// `drain` say so. The call never blocks: output the socket does not take
+/// at once is queued by Basalt.
+///
+/// Returns `false`, doing nothing, when `conn` is not a connection with an
+/// unanswered request (it may have closed while the program worked: that is
+/// normal), when a response to it was already begun, or when the status is
+/// below 200.
+pub fn respond(server: &mut Server, rt: &mut Runtime, conn: i64, r: &Response, body: &[u8]) -> bool {
+    let idx = lookup(server, conn)
+    if idx < 0 || server.slots[idx].state != cs_handling() || r.status < 200 {
+        return false
+    }
+    let to = reply_context(server, idx)
+    var out: bytes = seq_new()
+    let keep = write_head(server, &mut out, r, to, len(body) as i64)
+    let with_body = !to.head && status_has_body(r.status)
+    var sent: i64 = 0
+    if with_body {
+        sent = len(body) as i64
+    }
+    if with_body && len(body) > 16384 {
+        // A large body is queued by itself to save one copy.
+        let h = send(server, rt, idx, &out)
+        let b = send(server, rt, idx, body)
+    } else {
+        if with_body {
+            std::append_byte_slice(&mut out, body)
+        }
+        let w = send(server, rt, idx, &out)
+    }
+    server.slots[idx].status = r.status
+    server.slots[idx].sent = sent
+    finish_exchange(server, rt, idx, keep)
+    return true
+}
+
+/// `respond` with a body of the given content type.
+pub fn respond_bytes(server: &mut Server, rt: &mut Runtime, conn: i64, status: i32, content_type: &str, body: &[u8]) -> bool {
+    var r = response(status)
+    if !add_header_str(&mut r, "Content-Type", content_type) {
+        return false
+    }
+    return respond(server, rt, conn, &r, body)
+}
+
+/// `respond` with `text` as `text/plain; charset=utf-8`.
+pub fn respond_text(server: &mut Server, rt: &mut Runtime, conn: i64, status: i32, text: &str) -> bool {
+    let b = std::bytes_from_str(text)
+    return respond_bytes(server, rt, conn, status, "text/plain; charset=utf-8", &b)
+}
+
+/// `respond` with `html` as `text/html; charset=utf-8`.
+pub fn respond_html(server: &mut Server, rt: &mut Runtime, conn: i64, status: i32, html: &[u8]) -> bool {
+    return respond_bytes(server, rt, conn, status, "text/html; charset=utf-8", html)
+}
+
+/// `respond` with `json` as `application/json`. The bytes are sent as they
+/// are: they are not checked or encoded.
+pub fn respond_json(server: &mut Server, rt: &mut Runtime, conn: i64, status: i32, json: &[u8]) -> bool {
+    return respond_bytes(server, rt, conn, status, "application/json", json)
+}
+
+/// Answer with a redirect: `status` (301, 302, 303, 307 or 308, say) and a
+/// `Location` header. Returns `false`, sending nothing, when `location`
+/// holds a byte that is not valid in a header.
+pub fn respond_redirect(server: &mut Server, rt: &mut Runtime, conn: i64, status: i32, location: &str) -> bool {
+    var r = response(status)
+    if !add_header_str(&mut r, "Location", location) {
+        return false
+    }
+    let empty: bytes = seq_new()
+    return respond(server, rt, conn, &r, &empty)
+}
+
+/// Answer with a one-line plain-text page naming the status, such as
+/// `404 Not Found`.
+pub fn respond_error(server: &mut Server, rt: &mut Runtime, conn: i64, status: i32) -> bool {
+    var page: bytes = seq_new()
+    error_page(response_status(&response(status)), &mut page)
+    return respond_bytes(server, rt, conn, status, "text/plain; charset=utf-8", &page)
+}
+
+/// Answer a request that `route` did not find: 405 with an `Allow` header
+/// when the path has routes for other methods, else 404.
+pub fn respond_no_route(server: &mut Server, rt: &mut Runtime, conn: i64, router: &Router) -> bool {
+    var p: bytes = seq_new()
+    path(server, conn, &mut p)
+    var allow: bytes = seq_new()
+    allowed_methods(router, &p, &mut allow)
+    if len(allow) == 0 {
+        return respond_error(server, rt, conn, 404)
+    }
+    var r = response(405)
+    let a = add_header(&mut r, "Allow", &allow)
+    let t = add_header_str(&mut r, "Content-Type", "text/plain; charset=utf-8")
+    var page: bytes = seq_new()
+    error_page(405, &mut page)
+    return respond(server, rt, conn, &r, &page)
+}
+
+/// Begin a response whose body is sent in pieces: send the head now, then
+/// the body with `write_chunk`, and finish with `end_response`. `length`
+/// is the body's length when it is known, or negative: then an HTTP/1.1
+/// client gets a chunked body, and an HTTP/1.0 client gets a body that ends
+/// when the connection closes. For a `HEAD` request and for statuses 204
+/// and 304 the head is sent and the pieces are discarded.
+///
+/// Watch `pending` while writing: when it is high, stop, and continue on
+/// `Step::Drained(conn)`. Returns `false` in the cases `respond` does.
+pub fn begin_response(server: &mut Server, rt: &mut Runtime, conn: i64, r: &Response, length: i64) -> bool {
+    let idx = lookup(server, conn)
+    if idx < 0 || server.slots[idx].state != cs_handling() || r.status < 200 {
+        return false
+    }
+    let to = reply_context(server, idx)
+    var out: bytes = seq_new()
+    let keep = write_head(server, &mut out, r, to, length)
+    let with_body = !to.head && status_has_body(r.status)
+    {
+        let c = &mut server.slots[idx]
+        c.state = cs_streaming()
+        c.keep = keep
+        c.mute = !with_body
+        c.chunked = with_body && length < 0 && to.minor >= 1
+        c.left = length
+        if length < 0 {
+            c.left = -1
+        }
+        c.status = r.status
+        c.sent = 0
+    }
+    let w = send(server, rt, idx, &out)
+    return true
+}
+
+/// Send the next piece of a body begun with `begin_response`. Returns
+/// `false`, sending nothing, when `conn` has no response in progress, or
+/// when `data` would pass the length given to `begin_response`. An empty
+/// piece sends nothing.
+pub fn write_chunk(server: &mut Server, rt: &mut Runtime, conn: i64, data: &[u8]) -> bool {
+    let idx = lookup(server, conn)
+    if idx < 0 || server.slots[idx].state != cs_streaming() || server.slots[idx].file_fd >= 0 {
+        return false
+    }
+    let n = len(data) as i64
+    var chunked = false
+    {
+        let c = &mut server.slots[idx]
+        if c.mute || n == 0 {
+            return true
+        }
+        if c.left >= 0 {
+            if n > c.left {
+                return false
+            }
+            c.left = c.left - n
+        }
+        c.sent = c.sent + n
+        chunked = c.chunked
+    }
+    if chunked {
+        var out: bytes = seq_new()
+        encode_chunk(&mut out, data)
+        return send(server, rt, idx, &out)
+    }
+    return send(server, rt, idx, data)
+}
+
+// End the body of a streamed response and move on.
+fn finish_stream(server: &mut Server, rt: &mut Runtime, idx: i32) -> bool {
+    var chunked = false
+    var keep = false
+    var whole = true
+    {
+        let c = &mut server.slots[idx]
+        chunked = c.chunked
+        keep = c.keep
+        if !c.mute && c.left > 0 {
+            // Fewer bytes than promised: the connection cannot be reused.
+            whole = false
+            keep = false
+        }
+    }
+    if chunked {
+        let w = send(server, rt, idx, &std::bytes_from_str("0\r\n\r\n"))
+    }
+    finish_exchange(server, rt, idx, keep)
+    return whole
+}
+
+/// Finish a response begun with `begin_response`. Afterwards the
+/// connection waits for its next request or closes, as after `respond`.
+/// Returns `false` when `conn` has no response in progress, and when fewer
+/// bytes were written than the length given to `begin_response`: the
+/// connection is then closed, so the client sees the body cut short.
+pub fn end_response(server: &mut Server, rt: &mut Runtime, conn: i64) -> bool {
+    let idx = lookup(server, conn)
+    if idx < 0 || server.slots[idx].state != cs_streaming() || server.slots[idx].file_fd >= 0 {
+        return false
+    }
+    return finish_stream(server, rt, idx)
+}
+
+/// How many bytes of output are queued on `conn` and not yet taken by the
+/// socket (0 for a dead id). A program streaming a large body writes until
+/// this passes a threshold of its choice, then waits for `Step::Drained`.
+pub fn pending(server: &Server, rt: &Runtime, conn: i64) -> i32 {
+    let idx = lookup(server, conn)
+    if idx < 0 {
+        return 0
+    }
+    return basalt::stream_pending(rt, server.slots[idx].stream)
+}
+
+/// Drop a connection at once, without a response; queued output is lost.
+/// `Step::Closed(conn)` follows. Returns `false` for a dead id.
+pub fn abort(server: &mut Server, rt: &mut Runtime, conn: i64) -> bool {
+    let idx = lookup(server, conn)
+    if idx < 0 {
+        return false
+    }
+    abort_conn(server, rt, idx)
+    return true
+}
+
+/// Append an access-log line for the request on `conn` in the Common Log
+/// Format: `host - - [time] "METHOD target HTTP/1.x" status bytes`, without
+/// a line ending. `host` and `time` are the caller's: Basalt does not
+/// report the peer's address and Cave has no wall clock (pass `"-"` for
+/// what is unknown). `status` and `bytes` are those of the response sent
+/// (`-` for no body bytes), so call it after `respond` or `end_response`
+/// and before the next `next`. A `"` or `\` in the target is written with a
+/// backslash before it. Returns `false`, appending nothing, when `conn` has
+/// no request.
+pub fn access_log(server: &Server, conn: i64, host: &str, time: &str, out: &mut bytes) -> bool {
+    let idx = request_slot(server, conn)
+    if idx < 0 {
+        return false
+    }
+    let c = &server.slots[idx]
+    std::append_str(out, host)
+    std::append_str(out, " - - [")
+    std::append_str(out, time)
+    std::append_str(out, "] \"")
+    msg_method(&c.msg, out)
+    push(out, ' ')
+    for b in c.msg.text[c.msg.target_at:c.msg.target_end] {
+        if b == '"' || b == '\\' {
+            push(out, '\\')
+        }
+        push(out, b)
+    }
+    std::append_str(out, " HTTP/1.")
+    std::append_i64_decimal(out, c.msg.minor as i64)
+    std::append_str(out, "\" ")
+    std::append_i64_decimal(out, c.status as i64)
+    push(out, ' ')
+    if c.sent > 0 {
+        std::append_i64_decimal(out, c.sent)
+    } else {
+        push(out, '-')
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Static files
+// ---------------------------------------------------------------------------
+
+fn ends_with(p: &[u8], suffix: &str) -> bool {
+    let n = len(p)
+    let k = len(suffix)
+    return n >= k && eq_nocase(p[n - k:n], suffix)
+}
+
+/// The media type for a file name, by its extension (case-insensitive):
+/// HTML, CSS, JavaScript, JSON, plain text, XML, SVG, PNG, JPEG, GIF, WebP,
+/// ICO, PDF, WebAssembly, WOFF, WOFF2, MP3, MP4, WebM, Ogg, CSV, ZIP and
+/// gzip are known. Anything else is `application/octet-stream`.
+pub fn content_type(file_name: &[u8]) -> str {
+    if ends_with(file_name, ".html") || ends_with(file_name, ".htm") {
+        return "text/html; charset=utf-8"
+    }
+    if ends_with(file_name, ".css") {
+        return "text/css; charset=utf-8"
+    }
+    if ends_with(file_name, ".js") || ends_with(file_name, ".mjs") {
+        return "text/javascript; charset=utf-8"
+    }
+    if ends_with(file_name, ".json") {
+        return "application/json"
+    }
+    if ends_with(file_name, ".txt") || ends_with(file_name, ".md") {
+        return "text/plain; charset=utf-8"
+    }
+    if ends_with(file_name, ".csv") {
+        return "text/csv; charset=utf-8"
+    }
+    if ends_with(file_name, ".xml") {
+        return "application/xml"
+    }
+    if ends_with(file_name, ".svg") {
+        return "image/svg+xml"
+    }
+    if ends_with(file_name, ".png") {
+        return "image/png"
+    }
+    if ends_with(file_name, ".jpg") || ends_with(file_name, ".jpeg") {
+        return "image/jpeg"
+    }
+    if ends_with(file_name, ".gif") {
+        return "image/gif"
+    }
+    if ends_with(file_name, ".webp") {
+        return "image/webp"
+    }
+    if ends_with(file_name, ".ico") {
+        return "image/x-icon"
+    }
+    if ends_with(file_name, ".pdf") {
+        return "application/pdf"
+    }
+    if ends_with(file_name, ".wasm") {
+        return "application/wasm"
+    }
+    if ends_with(file_name, ".woff2") {
+        return "font/woff2"
+    }
+    if ends_with(file_name, ".woff") {
+        return "font/woff"
+    }
+    if ends_with(file_name, ".mp3") {
+        return "audio/mpeg"
+    }
+    if ends_with(file_name, ".mp4") {
+        return "video/mp4"
+    }
+    if ends_with(file_name, ".webm") {
+        return "video/webm"
+    }
+    if ends_with(file_name, ".ogg") {
+        return "audio/ogg"
+    }
+    if ends_with(file_name, ".zip") {
+        return "application/zip"
+    }
+    if ends_with(file_name, ".gz") {
+        return "application/gzip"
+    }
+    return "application/octet-stream"
+}
+
+// The canonical form of a path, appended to `out`; `false` if it does not
+// exist or is too long.
+fn real_path(path: &bytes, out: &mut bytes) -> bool {
+    var buf: bytes = seq_new()
+    for i in 0..4096 {
+        push(buf, 0)
+    }
+    let n = fs::realpath(path, &mut buf)
+    if n <= 0 || n > 4096 {
+        return false
+    }
+    std::append_byte_slice(out, buf[0:n as i32])
+    return true
+}
+
+// Turn a request's relative path into a file under `root`. Returns 0 and
+// the canonical file path in `full`, or the status to answer with.
+fn resolve_file(root: &[u8], relative: &[u8], full: &mut bytes) -> i32 {
+    let n = len(relative)
+    for c in relative {
+        if c == 0 {
+            return 400
+        }
+    }
+    var i = 0
+    while i <= n {
+        var j = i
+        while j < n && relative[j] != '/' {
+            j = j + 1
+        }
+        if j - i == 2 && relative[i] == '.' && relative[i + 1] == '.' {
+            return 403
+        }
+        i = j + 1
+    }
+    var base: bytes = seq_new()
+    std::append_byte_slice(&mut base, root)
+    var joined: bytes = seq_new()
+    std::append_byte_slice(&mut joined, root)
+    push(joined, '/')
+    std::append_byte_slice(&mut joined, relative)
+    if n == 0 || relative[n - 1] == '/' {
+        std::append_str(&mut joined, "index.html")
+    }
+    var real_root: bytes = seq_new()
+    var real_file: bytes = seq_new()
+    if !real_path(&base, &mut real_root) || !real_path(&joined, &mut real_file) {
+        return 404
+    }
+    // The file must be inside the root after symbolic links are resolved.
+    let k = len(real_root)
+    var inside = len(real_file) > k && std::bytes_eq(real_file[0:k], &real_root)
+    if inside && k > 1 && real_file[k] != '/' {
+        inside = false
+    }
+    if !inside {
+        return 403
+    }
+    std::append_bytes(full, &real_file)
+    return 0
+}
+
+// A parsed `Range` header: `kind` is 0 to ignore it, 1 for a range, 2 for
+// one that cannot be satisfied.
+struct ByteRange {
+    kind: i32,
+    first: i64,
+    length: i64,
+}
+
+// One byte range of a file of `size` bytes (RFC 9110 14.1.2). A value that
+// is malformed, in another unit, or names several ranges is ignored.
+fn parse_range(value: &[u8], size: i64) -> ByteRange {
+    let ignore = ByteRange { kind: 0, first: 0, length: size }
+    let unsatisfiable = ByteRange { kind: 2, first: 0, length: 0 }
+    let n = len(value)
+    if n < 7 || !eq_nocase(value[0:6], "bytes=") {
+        return ignore
+    }
+    let a = skip_blank(value, 6, n)
+    let b = trim_end(value, a, n)
+    let spec = value[a:b]
+    let dash = find_byte(spec, '-', 0)
+    if dash < 0 {
+        return ignore
+    }
+    let tail = spec[dash + 1:len(spec)]
+    if dash == 0 {
+        // The last `count` bytes.
+        var count = parse_length(tail)
+        if count < 0 {
+            return ignore
+        }
+        if count == 0 || size == 0 {
+            return unsatisfiable
+        }
+        if count > size {
+            count = size
+        }
+        return ByteRange { kind: 1, first: size - count, length: count }
+    }
+    let first = parse_length(spec[0:dash])
+    if first < 0 {
+        return ignore
+    }
+    var last = size - 1
+    if len(tail) > 0 {
+        last = parse_length(tail)
+        if last < first {
+            return ignore
+        }
+        if last > size - 1 {
+            last = size - 1
+        }
+    }
+    if first >= size {
+        return unsatisfiable
+    }
+    return ByteRange { kind: 1, first: first, length: last - first + 1 }
+}
+
+// Send more of a file body: up to 1 MiB a turn, and no more once 256 KiB
+// are queued. It continues on `Drained` or from the ready queue.
+fn pump_file(server: &mut Server, rt: &mut Runtime, idx: i32) {
+    if len(server.file_buf) == 0 {
+        for i in 0..65536 {
+            push(server.file_buf, 0)
+        }
+    }
+    var stream: i64 = 0
+    var id: i64 = 0
+    var fd = -1
+    var left: i64 = 0
+    {
+        let c = &server.slots[idx]
+        stream = c.stream
+        id = c.id
+        fd = c.file_fd
+        left = c.left
+    }
+    let before = basalt::stream_pending(rt, stream)
+    var moved: i64 = 0
+    var rounds = 0
+    var failed = false
+    while left > 0 && rounds < 16 && basalt::stream_pending(rt, stream) < 262144 {
+        var n = fs::read(fd, &mut server.file_buf)
+        if n <= 0 {
+            // The file is shorter than it was, or cannot be read.
+            failed = true
+            break
+        }
+        if n > left {
+            n = left
+        }
+        if !basalt::stream_write(rt, stream, server.file_buf[0:n as i32]) {
+            failed = true
+            break
+        }
+        left = left - n
+        moved = moved + n
+        rounds = rounds + 1
+    }
+    let queued = basalt::stream_pending(rt, stream)
+    {
+        let c = &mut server.slots[idx]
+        c.left = left
+        c.sent = c.sent + moved
+        if before == 0 && queued > 0 {
+            c.last_out = basalt::stream_bytes_out(rt, stream)
+            c.last_out_at = basalt::now()
+        }
+        if left == 0 || failed {
+            fs::close_fd(fd)
+            c.file_fd = -1
+        }
+    }
+    if failed {
+        close_conn(server, rt, idx)
+    } else if left == 0 {
+        let whole = finish_stream(server, rt, idx)
+    } else if queued == 0 {
+        push(server.ready, id)
+    }
+}
+
+/// Answer the request on `conn` with a file from the directory `root`.
+/// `relative` is the file's path below `root`, already percent-decoded,
+/// such as a route's `*path` parameter; an empty path, or one ending in
+/// `/`, means `index.html` in that directory. Returns the status sent, or 0
+/// when `conn` has no unanswered request.
+///
+///   - 200 with the file, its `Content-Type` by extension (`content_type`)
+///     and `Accept-Ranges: bytes`; for `HEAD`, the head alone.
+///   - 206 for a `GET` with a `Range` header naming one byte range
+///     (`bytes=0-99`, `bytes=100-`, `bytes=-50`), with `Content-Range`. A
+///     malformed `Range`, several ranges, or a request with `If-Range`
+///     gets the whole file. 416 when the range starts past the end.
+///   - 400 when the path holds a NUL byte; 403 when it has a `..` segment,
+///     or when the file is outside `root` once symbolic links are resolved
+///     (`fs::realpath`); 404 when there is no such regular file; 405 for a
+///     method other than `GET` and `HEAD`.
+///
+/// The body is sent by the server itself as `next` runs, 64 KiB at a time,
+/// and it stops reading the file while 256 KiB are queued, so a slow client
+/// costs memory for that much and no more. Reading a file blocks the event
+/// loop for the time of each read, as all file I/O does in Cave. No
+/// conditional requests (`If-Modified-Since`, `ETag`): Cave cannot read a
+/// file's modification time.
+pub fn serve_file(server: &mut Server, rt: &mut Runtime, conn: i64, root: &[u8], relative: &[u8]) -> i32 {
+    let idx = request_slot(server, conn)
+    if idx < 0 || server.slots[idx].state != cs_handling() {
+        return 0
+    }
+    var is_get = false
+    var is_head = false
+    var has_range = false
+    var range: bytes = seq_new()
+    {
+        let c = &server.slots[idx]
+        is_head = c.msg.is_head
+        is_get = msg_method_is(&c.msg, "GET")
+        var unused: bytes = seq_new()
+        has_range = is_get && msg_header(&c.msg, "range", &mut range) && !msg_header(&c.msg, "if-range", &mut unused)
+    }
+    if !is_get && !is_head {
+        var r = response(405)
+        let a = add_header_str(&mut r, "Allow", "GET, HEAD")
+        let t = add_header_str(&mut r, "Content-Type", "text/plain; charset=utf-8")
+        var page: bytes = seq_new()
+        error_page(405, &mut page)
+        let ok = respond(server, rt, conn, &r, &page)
+        return 405
+    }
+    var full: bytes = seq_new()
+    let refused = resolve_file(root, relative, &mut full)
+    if refused != 0 {
+        let ok = respond_error(server, rt, conn, refused)
+        return refused
+    }
+    var fd = -1
+    match fs::open_regular_file_bytes(&full) {
+        Ok(f) => { fd = fs::into_fd(f) }
+        Err(e) => { }
+    }
+    if fd < 0 {
+        let ok = respond_error(server, rt, conn, 404)
+        return 404
+    }
+    let size = fs::seek_fd(fd, 0, fs::seek_end())
+    if size < 0 {
+        fs::close_fd(fd)
+        let ok = respond_error(server, rt, conn, 500)
+        return 500
+    }
+    var span = ByteRange { kind: 0, first: 0, length: size }
+    if has_range {
+        span = parse_range(&range, size)
+    }
+    if span.kind == 2 {
+        fs::close_fd(fd)
+        var r = response(416)
+        var total: bytes = seq_new()
+        std::append_str(&mut total, "bytes */")
+        std::append_i64_decimal(&mut total, size)
+        let cr = add_header(&mut r, "Content-Range", &total)
+        let t = add_header_str(&mut r, "Content-Type", "text/plain; charset=utf-8")
+        var page: bytes = seq_new()
+        error_page(416, &mut page)
+        let ok = respond(server, rt, conn, &r, &page)
+        return 416
+    }
+    var status = 200
+    if span.kind == 1 {
+        status = 206
+    }
+    var r = response(status)
+    let t = add_header_str(&mut r, "Content-Type", &content_type(&full))
+    let ar = add_header_str(&mut r, "Accept-Ranges", "bytes")
+    if status == 206 {
+        var cr: bytes = seq_new()
+        std::append_str(&mut cr, "bytes ")
+        std::append_i64_decimal(&mut cr, span.first)
+        push(cr, '-')
+        std::append_i64_decimal(&mut cr, span.first + span.length - 1)
+        push(cr, '/')
+        std::append_i64_decimal(&mut cr, size)
+        let c = add_header(&mut r, "Content-Range", &cr)
+    }
+    if fs::seek_fd(fd, span.first, fs::seek_set()) < 0 || !begin_response(server, rt, conn, &r, span.length) {
+        fs::close_fd(fd)
+        let ok = respond_error(server, rt, conn, 500)
+        return 500
+    }
+    if is_head || span.length == 0 {
+        fs::close_fd(fd)
+        let whole = finish_stream(server, rt, idx)
+        return status
+    }
+    server.slots[idx].file_fd = fd
+    pump_file(server, rt, idx)
+    return status
+}
